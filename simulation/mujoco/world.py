@@ -61,12 +61,11 @@ class World:
         self._targets = deque()
         settings = dict(actuator_settings)
         voltage = settings.pop("vin")
-        if not isfinite(voltage) or voltage <= 0:
-            raise ValueError("The actuator supply voltage must be positive and finite")
+        if voltage is None:
+            raise ValueError("The actuator supply voltage must be specified")
         motor = load_model_from_dict(actuator_parameters)
-        configure_model(motor, **settings)
-        motor.actuator.vin = voltage
-        force_limit = voltage * motor.kt.value / motor.R.value
+        configure_model(motor, vin=voltage, **settings)
+        force_limit = motor.nominal_stall_torque_nm()
         for name in joints:
             drive = spec.add_actuator(
                 name=name,
@@ -161,6 +160,9 @@ class World:
         self.prime(home)
         if self._head_drive is not None:
             self._head_drive.reference[:] = home[self._head_axes]
+        if (not data.eq_active[self._stand] or not np.array_equal(data.qpos, self._initial_qpos)
+                or np.any(data.qvel) or np.any(data.ctrl)):
+            raise RuntimeError("The simulation did not confirm its initial stand pose with torque off")
         return home
 
     def advance(self, target_rad: np.ndarray, torque_off: np.ndarray, release_stand: bool = False) -> None:

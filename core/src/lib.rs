@@ -30,7 +30,8 @@ pub use binding::{
 };
 pub use body::{BodyFeedback, TransitionInput, WalkAcceleration, WalkInput};
 pub use device::{
-    Device as ManagedHardware, FleetHandbackNotice, FleetStopRead, FleetStopTime, read_host_stop,
+    Device as ManagedHardware, FleetCancelReset, FleetHandbackNotice, FleetStopRead, FleetStopTime,
+    read_host_stop,
 };
 pub use stop_window::FleetStopConfirmation;
 
@@ -59,6 +60,7 @@ pub struct Core<B: Device> {
     ordinary: Mutex<B>,
     stop_read: B::StopRead,
     fleet_handback: Option<Arc<FleetHandbackNotice>>,
+    fleet_cancel_reset: Option<FleetCancelReset<B::Revocation>>,
     revoke: B::Revocation,
     policy_workers: Mutex<Vec<std::thread::JoinHandle<()>>>,
     workers: Mutex<Vec<JoinHandle<()>>>,
@@ -67,9 +69,10 @@ pub struct Core<B: Device> {
     next_connection: std::sync::atomic::AtomicU64,
 }
 
-struct DeviceProjections<StopRead> {
+struct DeviceProjections<StopRead, Revocation> {
     stop_read: StopRead,
     fleet_handback: Option<Arc<FleetHandbackNotice>>,
+    fleet_cancel_reset: Option<FleetCancelReset<Revocation>>,
     body_observations: Option<observation::BodySource>,
     gimbal_attitude: Option<gimbal::GimbalAttitudeSource>,
 }
@@ -104,6 +107,30 @@ impl<B: FleetControl + Send + 'static> Core<B> {
         notice: Option<Arc<FleetHandbackNotice>>,
         body_observations: bool,
     ) -> io::Result<Arc<Self>> {
+        Self::open_managed_fleet_with_cancel_reset(
+            binding,
+            record_path,
+            open_fleet,
+            notice,
+            None,
+            body_observations,
+        )
+    }
+
+    /// Configure a verified simulation reset as the explicit cancellation operation.
+    pub fn open_managed_fleet_with_cancel_reset(
+        binding: RunBinding,
+        record_path: &Path,
+        open_fleet: impl FnOnce() -> io::Result<(B, FleetStopRead<B>)>,
+        notice: Option<Arc<FleetHandbackNotice>>,
+        cancel_reset: Option<FleetCancelReset<B::Revocation>>,
+        body_observations: bool,
+    ) -> io::Result<Arc<Self>> {
+        if notice.is_some() && cancel_reset.is_some() {
+            return Err(invalid(
+                "Fleet cancellation requires a single device completion path",
+            ));
+        }
         let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")?
             .trim()
             .to_owned();
@@ -124,6 +151,7 @@ impl<B: FleetControl + Send + 'static> Core<B> {
             DeviceProjections {
                 stop_read,
                 fleet_handback: notice,
+                fleet_cancel_reset: cancel_reset,
                 body_observations: body_source,
                 gimbal_attitude: None,
             },
@@ -144,13 +172,17 @@ impl<B: Device> Core<B> {
         binding: RunBinding,
         ordinary: B,
         revoke: B::Revocation,
-        projections: DeviceProjections<B::StopRead>,
+        projections: DeviceProjections<B::StopRead, B::Revocation>,
         joints: Vec<BoundJoint>,
         boot: String,
         record_path: &Path,
     ) -> io::Result<Arc<Self>> {
         let feed = Arc::new(observation::Feed::new(binding.config.observation_readers)?);
-        let record = Record::open(record_path, Arc::clone(&feed))?;
+        let record = Record::open(
+            record_path,
+            Arc::clone(&feed),
+            projections.fleet_cancel_reset.is_some(),
+        )?;
         let unresolved = record.occupied()?;
         let core = Arc::new(Self {
             binding,
@@ -164,6 +196,7 @@ impl<B: Device> Core<B> {
             ordinary: Mutex::new(ordinary),
             stop_read: projections.stop_read,
             fleet_handback: projections.fleet_handback,
+            fleet_cancel_reset: projections.fleet_cancel_reset,
             policy_workers: Mutex::new(Vec::new()),
             workers: Mutex::default(),
             revoke,

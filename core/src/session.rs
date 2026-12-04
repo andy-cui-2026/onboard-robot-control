@@ -354,7 +354,7 @@ impl<B: Device> Core<B> {
                         "cancel requires the original manual Skill grant".into(),
                     ));
                 }
-                return self.release(&source.identity, *number, target, &req);
+                return self.release(source, *number, target, &req);
             }
             Request::QueryMode { binding, mode } => {
                 let now = monotonic_ns();

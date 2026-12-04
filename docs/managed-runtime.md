@@ -92,6 +92,14 @@ budget must exceed that sample count times `max_sample_span`. The assembly
 supplies these durations. The read cadence also bounds a window of `k`
 consecutive sample intervals. The reads after the first sample span at least
 `(k - 1) * max_sample_span`, which must fit within `k * max_sample_gap`.
+
+An assembly that supplies a Fleet handback notice can set
+`control.device.stop_confirmation.cancel_settlement_max_wait` for a numbered
+explicit retry after a failed cancellation on the same fenced generation.
+The retry reads fresh stop feedback under one absolute deadline. The
+Native MuJoCo assembly uses the verified reset described below, so this
+optional field can be omitted from its profile.
+
 Each mode supplies
 `name`, `priority`, `preempts`, `scope` and `synchronized_feedback`.
 `control.device.policy_setup` holds the assembly's optional process-wide
@@ -226,14 +234,21 @@ Walk. Submit `SelectTransition` once for the bound transition. Completion holds
 the terminal reference. The first cycle qualifies actual joint and inertial
 feedback against the selected mode.
 
-Cancel skill sends a new numbered `Release` targeting
-`CancelLocomotion(grant)` from the original trusted Skill execution. Query
-that Release for the original handback, including when protection has already
-confirmed stop. A simulated provider can return to its stand after both the
-explicit cancellation and that generation's stopped handback are durable.
-The provider must match its stopped generation and exclude any newer writer.
-Ordinary Release, disconnect, and automatic protection preserve the final
-simulated pose. The existing pose stream provides physical return readback.
+Cancel skill sends a numbered `Release` targeting `CancelLocomotion(grant)`
+from the original trusted Skill execution. In Native MuJoCo, the eligible
+request closes the original writer and waits for any device mutation to
+leave the world lock. Under that lock the provider verifies the same fenced
+generation, restores the world's initial stand pose and verifies the stand,
+pose and torque-off state. The cancellation receipt becomes confirmed after
+the verified result commits. Query or Wait for that exact Release. An
+earlier ordinary handback remains independently queryable, including when
+its feedback could not confirm a stop. An old generation cannot reset a
+new writer or a replacement world. The reset must fit both the current
+request and the original Run authorization. Its cutoff does not shorten
+the deadline for fencing the writer. A transient ledger write failure
+retries the commit without another reset.
+Ordinary Release, disconnect, and automatic protection run their original
+stop confirmation. The pose stream provides return readback.
 The assembly can set the original manual Walk acceleration with
 `FleetPolicy::with_manual_walk_acceleration`. The ramp starts from the
 latest adopted velocity and zero applies on the next eligible cycle.

@@ -2,12 +2,14 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use onboard_robot_control_sdk::monotonic_ns;
-use pyo3::{prelude::*, types::PyModule};
+use pyo3::{ffi, prelude::*, types::PyModule};
 use rustix::thread::CpuSet;
 use rustix::time::{ClockId, clock_gettime};
 use std::{
     io,
+    mem::MaybeUninit,
     path::Path,
+    sync::Once,
     time::{Duration, Instant},
 };
 
@@ -202,17 +204,45 @@ impl CycleTiming {
     }
 }
 
+fn with_plant_module<T>(
+    use_module: impl FnOnce(Bound<'_, PyModule>) -> PyResult<T>,
+) -> io::Result<T> {
+    static INITIALIZE: Once = Once::new();
+    INITIALIZE.call_once(|| {
+        // SAFETY: This executable initializes CPython only here, before the first attachment.
+        // Successful initialization holds the GIL on this thread until PyEval_SaveThread.
+        unsafe {
+            let mut config = MaybeUninit::<ffi::PyConfig>::uninit();
+            ffi::PyConfig_InitPythonConfig(config.as_mut_ptr());
+            let mut config = config.assume_init();
+            // Keep CPython's standard library and the launcher's explicit PYTHONPATH.
+            config.site_import = 0;
+            config.user_site_directory = 0;
+            config.safe_path = 1;
+            config.parse_argv = 0;
+            config.install_signal_handlers = 0;
+            let status = ffi::Py_InitializeFromConfig(&config);
+            if ffi::PyStatus_Exception(status) != 0 {
+                ffi::Py_ExitStatusException(status);
+            }
+            ffi::PyConfig_Clear(&mut config);
+            ffi::PyEval_SaveThread();
+        }
+    });
+    Python::attach(|py| use_module(PyModule::import(py, "simulation.mujoco.plant")?))
+        .map_err(io::Error::other)
+}
+
 pub fn frozen_timestep(scene: &Path, digest: &str, period: Duration) -> io::Result<Duration> {
     let period_ns = u64::try_from(period.as_nanos()).map_err(io::Error::other)?;
     let scene = scene.to_str().ok_or(io::ErrorKind::InvalidInput)?;
-    Python::attach(|py| {
-        PyModule::import(py, "simulation.mujoco.plant")?
+    with_plant_module(|plant| {
+        plant
             .getattr("frozen_timestep_ns")?
             .call1((scene, digest, period_ns))?
             .extract()
             .map(Duration::from_nanos)
     })
-    .map_err(io::Error::other)
 }
 
 impl Plant {
@@ -231,10 +261,16 @@ impl Plant {
         let scenario = scenario.to_string();
         let (path, pose_digest) = initial;
         let path = path.to_str().ok_or(io::ErrorKind::InvalidInput)?;
-        let mut plant = Python::attach(|py| {
-            let inner = PyModule::import(py, "simulation.mujoco.plant")?
-                .getattr("Plant")?
-                .call1((scene, digest, period_ns, scenario, path, pose_digest, head))?;
+        let mut plant = with_plant_module(|plant| {
+            let inner = plant.getattr("Plant")?.call1((
+                scene,
+                digest,
+                period_ns,
+                scenario,
+                path,
+                pose_digest,
+                head,
+            ))?;
             Ok::<_, PyErr>(Self {
                 joints: inner.getattr("joints")?.extract()?,
                 joint_limits: inner.getattr("joint_limits_rad")?.extract()?,
@@ -243,8 +279,7 @@ impl Plant {
                 inner: inner.unbind(),
                 snapshots: None,
             })
-        })
-        .map_err(io::Error::other)?;
+        })?;
         if let Some((socket, uid, binding)) = robot_pose {
             let sample = plant.decode_feedback(plant.sample_values()?)?;
             let reader = RobotReader {
@@ -450,10 +485,10 @@ impl Plant {
     pub fn return_to_stand(
         &self,
         generation: u64,
+        deadline: Instant,
         record: impl Fn(serde_json::Value),
-    ) -> io::Result<()> {
-        let capture = |event: &str| -> io::Result<()> {
-            let sample = self.sample()?;
+    ) -> io::Result<Sample> {
+        let capture = |event: &str, sample: &Sample| {
             let joints: std::collections::BTreeMap<_, _> =
                 self.joints.iter().zip(&sample.positions).collect();
             let frame = serde_json::json!({
@@ -466,11 +501,23 @@ impl Plant {
                 "joint_positions_rad": joints,
             });
             record(frame);
-            Ok(())
         };
-        capture("simulation_before_stand_reset")?;
-        self.call("return_to_stand")?;
-        capture("simulation_on_stand")
+        if let Ok(sample) = self.sample() {
+            capture("simulation_before_stand_reset", &sample);
+        }
+        Python::attach(|py| {
+            if Instant::now() >= deadline {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            self.inner
+                .bind(py)
+                .call_method0("return_to_stand")
+                .map(drop)
+                .map_err(io::Error::other)
+        })?;
+        let sample = self.sample()?;
+        capture("simulation_on_stand", &sample);
+        Ok(sample)
     }
 
     fn call(&self, name: &str) -> io::Result<()> {
