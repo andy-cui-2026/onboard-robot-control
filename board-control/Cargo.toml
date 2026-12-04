@@ -1,0 +1,28 @@
+# SPDX-FileCopyrightText: 2026 mimicverse.ai
+# SPDX-License-Identifier: GPL-3.0-only
+
+[package]
+name = "onboard-board-control"
+description = "Managed HD1910 body control service for Linux"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "robot-control"
+path = "src/main.rs"
+
+[dependencies]
+libc = "=0.2.178"
+onboard-hardware-sdk.workspace = true
+onboard-robot-control-assembly = { path = "../assembly", version = "=0.1.0" }
+onboard-robot-control-board-io = { path = "../board-io", version = "=0.1.0" }
+onboard-robot-control-runtime = { path = "../runtime", version = "=0.1.0" }
+onboard-robot-control-sdk = { path = "../sdk", version = "=0.1.0" }
+onboard-robot-control-teaching = { path = "../teaching", version = "=0.1.0" }
+rustix = { workspace = true, features = ["net"] }
+serde.workspace = true
+serde_json.workspace = true

@@ -1,0 +1,497 @@
+<!--
+SPDX-FileCopyrightText: 2026 mimicverse.ai
+SPDX-License-Identifier: GPL-3.0-only
+-->
+
+# Managed Robot Control process
+
+Onboard builds and installs the `onboard-robot-control-runtime` executable and
+passes the effective configuration from its verified profile. The provider
+opens the configured fleet and ledger, verifies the typed Run Binding with
+Core, and serves separate sockets for direct control, Skill Execution,
+management and observations. The provider supports discrete calibrated position
+control and tracking modes supplied by the assembly.
+
+```sh
+onboard-robot-control-runtime check-config --config "$CONTROL_CONFIG"
+onboard-robot-control-runtime serve --config "$CONTROL_CONFIG"
+onboard-robot-control-runtime serve --config "$CONTROL_CONFIG" --settlement-only
+onboard-robot-control-runtime status --config "$CONTROL_CONFIG"
+onboard-robot-control-runtime drain --config "$CONTROL_CONFIG"
+onboard-robot-control-runtime revoke-observation --config "$CONTROL_CONFIG" "$OBSERVATION_SOCKET"
+```
+
+Use `--settlement-only` when starting a provider to settle a previous
+installation's ledger. Core closes ordinary admission before publishing any
+listener. The same process exposes management and original operation queries.
+`READY` reports the existing control state, including `Drained` for confirmed
+handoff or `NeedsSettlement` while an original obligation remains. The
+supervisor uses the normal `drain` and stop sequence. To admit new grants,
+start a fresh process with the ordinary command.
+
+The configuration version is 2. `config.settings` supplies the fields below.
+File and socket paths are absolute. The Onboard profile supplies this service's
+distinct durable and runtime directories. The provider checks the resolved
+paths before opening the ledger. With `NOTIFY_SOCKET` set, the service manager
+must supply both `RUNTIME_DIRECTORY` and `STATE_DIRECTORY`, and each must
+contain its corresponding configured directory. Standalone runs use the
+explicit profile paths. Durations are JSON objects
+with `secs` and `nanos`.
+
+`check-config` decodes the same Fleet or G474 profile as `serve` and applies the
+shared static checks for paths, budgets, principals, device scopes and modes.
+The Fleet host prepares the typed layout without opening it. Configured tracking
+modes must qualify before the service prepares an evaluator or its shared setup.
+It reports the effective file's `config_sha256` and its dedicated Skill
+socket and capacity as one entry in `control_skill_endpoint_offers`. The entry
+has `socket_path` and `connections`. The paired Skill Runtime reports its
+connection demand in `control_skill_endpoint_requirements`. This provider's
+requirements are empty. The command reads the configuration file and writes
+the result to standard output. Service startup verifies resolved paths, the
+prepared evaluator, board-local deadlines and actual device capabilities.
+
+Use `check-config --config PATH --skill-dispatch-stdin` to qualify current Skill
+dispatch while checking the configuration. Provide a JSON array on standard
+input. Each entry contains `socket_path`, `uid` (a numeric Unix user ID),
+`run_binding`, `mode` and `resources` (the requested names as a string array).
+Onboard supplies the assembled dispatch entries with the effective UIDs from
+the Skill service units. Each Control provider selects entries for its configured
+dedicated Skill socket and checks the Skill Runtime role and the same binding,
+mode and exact resource scope used for device admission. The provider reports
+its offer even when no entry targets its socket. A denied entry for that socket
+fails the command before it prints a report. Onboard matches all required
+sockets against the reported offers and checks uniqueness and connection
+capacity across the assembly.
+Board-local peer authentication, deadlines and device state qualify each
+live request. Historical operation queries use the existing execution session.
+
+The configuration has the following required sections.
+
+| Field | Input |
+| --- | --- |
+| `sockets` | `lock`, `control`, `skill`, `management` and `observations`. Each observation entry has `path`, `uid`, `feedback`, `receipts`, `capacity`, `check_period` and an optional `body_feedback` flag. Use an empty observation list and zero observation readers when disabled. |
+| `runtime_directory`, `persistent_directory` and `ledger` | The service's socket and lock directory, the distinct durable directory, and the ledger file in that durable directory. Existing ledger and sidecar files must be regular, unaliased files. |
+| `supervisor_uid` | Unix identity allowed to use the management endpoint. |
+| Process budgets | `startup_budget`, `local_io_budget`, `shutdown_check_period` and `max_connections_per_endpoint`. |
+| `hardware` | The required, typed device input for the assembled host. Fleet supplies `handoff_bound`, `receipt_capacity` and `buses`. Each bus supplies `endpoint`, `baud`, `transfer_timeout`, `read_groups` and `write_profile`. Groups supply `reply_bound` and ordered `motors`. Each motor supplies `id`, `joint`, `raw_zero`, `direction`, `calibrated_limits_rad`, `control_limits_rad`, `max_current_counts` and `max_speed_counts`. The write profile supplies `adoption_bound` and `revoke_readback_bound`. The Hardware Interface backend qualifies the fixed device register recipe. |
+| `control` | `identity`, `valid_for`, `reclaim_after`, `sources`, `modes`, `device`, `observation_readers`, `max_grant` and `protection_budget`. Sources supply `uid`, `identity`, `generation`, `role` and allowed `modes`. Roles are `independent` and `skill_runtime`. |
+
+The managed binding stays available for the life of the service. Its
+configured grant limits are relative to each acquisition. The cutoff is the
+earliest of `valid_for`, `max_grant`, `reclaim_after` less the protection
+reserve, and any absolute execution authorization deadline. An independent
+source can query the installed modes before acquiring a device. Observation
+connections remain authorized until disconnection or explicit revocation.
+
+For Fleet, `control.device` supplies `max_feedback_age`, `max_sample_span`,
+`adoption_margin`, `stopped_velocity_rad_per_s`, and `stop_confirmation`.
+The stop confirmation requires a nonzero `minimum_duration` inside the
+protection budget and a nonzero `max_sample_gap`. Covering the duration requires
+at least `ceil(minimum_duration / max_sample_gap) + 1` samples. The protection
+budget must exceed that sample count times `max_sample_span`. The assembly
+supplies these durations. The read cadence also bounds a window of `k`
+consecutive sample intervals. The reads after the first sample span at least
+`(k - 1) * max_sample_span`, which must fit within `k * max_sample_gap`.
+Each mode supplies
+`name`, `priority`, `preempts`, `scope` and `synchronized_feedback`.
+`control.device.policy_setup` holds the assembly's optional process-wide
+policy inputs. In a Walk assembly it selects the installed inference library,
+the attitude source and the gravity norm tolerance once. Each mode carries
+its own model, manifest, mapping and execution parameters.
+
+Each mode with tracking also supplies a `tracking` object with `slots`,
+`period`, `startup_timeout`, `cycle_budget` and the typed assembly `policy`
+input. A discrete mode omits `tracking`. A tracking object requires `policy`;
+errors from policy preparation fail startup. Onboard owns the model and
+native runtime selections, fleet mapping, sampler configuration and budgets.
+
+The Fleet assembly creates a `BodyFeedback` publisher from this crate.
+Publish the device's `BodyObservation` from the SDK and withdraw it with
+`publish(None)` when the source loses its observation. Pass the same publisher
+to the prepared Walk and Transition policies. The preparer returns a
+`FleetPolicy`, using `FleetPolicy::locomotion` with the loaded evaluator,
+its state and workspace requirements, and the profile's reference and timing
+limits. Runtime sets the adoption evidence and missing-candidate protection.
+The `FleetPolicy::playback` constructor uses that protection for playback
+with the supplied joint limits. Positions policies can supply their own
+qualified execution shape. Model loading stays with the assembly.
+
+Before deploying a policy, the assembly calls `fleet_policy` with the
+effective profile bytes and selected mode. The function decodes the same
+versioned profile as `run` and returns the binding, control socket, zero-based
+mode index, typed fleet input, process-wide policy setup, and the policy input,
+slot limit, period and portable protection conditions of one named Fleet
+tracking mode. These conditions contain the selected timing and feedback
+values from the decoded profile. The assembly can combine them with the
+qualified device and policy inputs in its motion approval. It can prepare
+the fleet layout and qualify the model against it before opening devices or
+starting the observation source. Service startup still validates its paths,
+budgets and prepared Run Binding.
+
+A successful process startup reports the binding, effective configuration
+SHA-256 and initial Core state. `READY=1` indicates the process can handle
+requests. A Fleet starting in `Standby` waits at readiness for the body
+feedback required by its bound Walk and Transition modes. Every required
+input must meet its mode's age and span limits within the original absolute
+startup deadline. Until then the listeners do not accept requests.
+`--settlement-only` and startup with an unresolved device obligation keep
+settlement access independent of body feedback.
+The management `status` response independently reports whether the
+Core is in `Standby`, `Controlling`, `NeedsSettlement`, `Draining` or `Drained`.
+For bindings with Walk or Transition modes, `status` also reports
+`body_feedback_available`. It is true when each configured body input has a
+qualified observation within that mode's age and inertial span limits at readback.
+The existing sampler withdraws its observation on stream loss. If two consecutive
+snapshot reads both overlap a publication, `status` conservatively reports
+`false`. An assembly that requires body feedback rechecks the same management
+endpoint within its original activation deadline and requires `true` before
+opening task admission.
+An observation endpoint with `body_feedback: true` samples the bound Fleet
+body source at its configured `check_period`. All locomotion modes in that
+binding must share the source. The `BodyFeedback` frame identifies the binding
+and carries angular velocity, projected gravity and the original observation
+interval. Its `valid_until` uses the strictest configured body age. The stream
+sends an empty sample when feedback is unavailable or withdrawn. Readers also
+expire the last sample at `valid_until` and clear it on a disconnected stream.
+Grant state and the joint and body coherence check remain part of control admission.
+The selected mode checks joint coherence and entry posture at Acquire.
+For a Walk mode, the authorized `QueryMode` response includes
+`walk_control` with the inclusive body-frame forward, lateral and yaw
+limits from that mode. Transition modes have their own reference and do not
+expose a velocity input.
+Bindings without a body input omit the field. Drain and handback operate
+independently of body feedback.
+An unresolved original device obligation leaves the process reachable and
+the affected scope closed to new control. Initial `Standby` also requires a
+fresh qualified stopped device read before the ordinary endpoints open.
+After the Fleet fence has confirmed torque off, protection can take another
+fresh batch if otherwise qualified joints are still moving. Rechecks start
+at least one configured sample span apart and leave another sample span
+before the original protection deadline. Invalid feedback or too little time
+for another batch leaves the handoff unconfirmed. Handback waits read the
+original ledger.
+An unconfirmed handoff can be retried on the original generation while its
+receipt is waiting for the ledger writer. A confirmed handoff continues to
+occupy the scope until its result is durable. Ordinary submission uses the
+original send cutoff when the authority lock is busy. An elapsed cutoff and
+an observed closed authorization have separate outcomes.
+A failed startup notification prevents any ordinary admission. During
+recovery the process keeps original-number queries and settlement available
+with ordinary admission sealed.
+
+For normal shutdown, the supervisor stops new task admission and calls
+`drain` over the authorized management endpoint. This closes ordinary control
+admission and uses the original Core authority and device settlement. Keep
+the service and Backend available while drain is pending or unconfirmed. Only
+invoke the service manager's normal stop after `drain` returns `Drained` and
+exits successfully. Failed or pending drain prints the current state and
+returns a failure status. Original-number `Query` remains available on the
+authenticated owner session while the service is running.
+
+## Skill Runtime socket
+
+The trusted process opens the configured Skill socket and applies its I/O
+budget. `Client::bind_execution(socket, &claim)` sends the wire 1 execution
+bootstrap and waits for Core's acknowledgment. `ExecutionBinding` carries
+`run_binding`, `execution`, `step`, `target_revision`, `modes` and `until`.
+The source UID and generation come from the provider's configured binding.
+Core checks the actual peer UID and Skill role before decoding the bootstrap,
+then validates its scope with the same session rule as its local port.
+A mismatched run binding is restricted to original-number historical queries.
+The returned SDK client uses the normal `Acquire`, `Submit`, `Release`
+and `Query` calls. Onboard supplies the endpoint and service identities.
+The Skill Runtime obtains the claim from its own authorized execution.
+
+### Manual locomotion
+
+On that owning connection, submit one `AcquireManualLocomotion` with the one
+selected action in `modes`. The request deadline bounds opening the writer.
+After opening, the bound mode's startup timeout allows the first adoption,
+subject to the current execution authorization.
+Once admitted, the connection owns the same writer through the current
+Skill execution authorization. Before that deadline, the owning Skill
+connection may send `RenewManualLocomotion` with a refreshed
+`ExecutionBinding` for the same execution, step, target revision, binding
+and mode scope. Refreshing advances `authorized_until` on the original grant.
+Renew before the current authorization no longer covers the next cycle's
+device deadline and adoption margin. The same authorization is checked when
+the provider accepts the prepared cycle.
+Release, disconnect, drain, authorization expiry and protection close the
+writer. Send `HoldAndEnable` once before the first motion.
+
+Use numbered `Submit` requests with `WalkVelocity` to start or update the bound
+Walk. Its `walk_control` limits still apply. Stop and X send three zero
+components to hold terminal support on the same writer. A later update resumes
+Walk. Submit `SelectTransition` once for the bound transition. Completion holds
+the terminal reference. The first cycle qualifies actual joint and inertial
+feedback against the selected mode.
+
+Cancel skill sends a new numbered `Release` targeting
+`CancelLocomotion(grant)` from the original trusted Skill execution. Query
+that Release for the original handback, including when protection has already
+confirmed stop. A simulated provider can return to its stand after both the
+explicit cancellation and that generation's stopped handback are durable.
+The provider must match its stopped generation and exclude any newer writer.
+Ordinary Release, disconnect, and automatic protection preserve the final
+simulated pose. The existing pose stream provides physical return readback.
+The assembly can set the original manual Walk acceleration with
+`FleetPolicy::with_manual_walk_acceleration`. The ramp starts from the
+latest adopted velocity and zero applies on the next eligible cycle.
+
+A pending Submit does not report adoption. Query the original Submit
+number for its durable disposition. `QueryLocomotion` on the original
+Acquire returns the current mode, phase and latest confirmed motion
+transaction, including the actor's commanded velocity when applicable.
+Use the observation stream for measured feedback. Release and handback use
+their existing original-number protocol. The Fleet retires confirmed
+steady position cycles after publication and retires a public motion
+receipt only after its durable write. Those retirements do not repeat
+device work or acquire another writer.
+
+### Skill original-operation readback
+
+Bind a fresh connection on the configured Skill socket and send `Wait` as
+its first and only request. The execution binding selects the same original
+operation namespace as `Query`. Use the board's existing absolute deadline.
+The effective cutoff also respects the authenticated execution window.
+
+`Receipt` returns the first durable Submit or Release disposition, including
+the published grid for a Walk Submit. Device receipts with uncertain physical
+adoption retain that uncertainty. `WalkFinished` waits through grid
+publication for the original plan disposition, including the existing
+unconfirmed result after interruption. For a manual transition, use
+`TransitionFinished` for terminal or interrupted motion and the original
+Acquire for handback. If the slot writer ends without a durable transition
+result, the original reports `ManualMotionUnconfirmed` and retains any durable
+`first_adoption`. `Handback` waits on the original
+Acquire for confirmed handback or denial. A live grant is available on the
+owning connection. Explicit point queries and per-slot queries use `Query`.
+
+The outcome uses the ordinary reply frame. The provider closes the connection
+after the reply. Timeout, disconnect, or drain may end the connection
+without a reply. A needed lock that is temporarily busy wakes the same
+readback on release, subject to that same deadline and cancellation. Keep
+the original operation number for a subsequent point query. An existing
+command connection retains its established disconnect protection.
+
+Budget the existing Skill endpoint for one owning connection, one independent
+settlement readback, and the installed number of explicit query sessions.
+The wait shares the endpoint limit and releases the same slot on exit.
+
+## Recorder observation intake
+
+Approved local consumers can use `Client::next_observation`. A recorder
+that owns its socket can pass a reader with cancellation and an absolute
+deadline to `read_observation`. EOF at a frame boundary returns `None`;
+an incomplete frame returns an I/O error. The intake permission applies to its
+connection and selected feedback and receipt streams. The authorized
+supervisor can withdraw one configured observation socket with
+`revoke-observation`. Once withdrawal succeeds, that endpoint sends no more
+bytes. A reader can still receive bytes already accepted by the kernel.
+If withdrawal or backpressure cuts a frame short, the connection ends with
+an unknown tail. New connections to the withdrawn endpoint are refused.
+Other observation permits and control authority carry on.
+Onboard supplies the effective permissions for each fresh process from the
+verified profile. The Recorder manages
+disclosure permission separately. Preserve the full `u64` sequence in its
+mixed event order, the `Started` frame, original time and device or operation
+identity, observed gaps and the unknown tail on disconnect. Protobuf
+encoding for the agreed record belongs on the non-real-time consumer side
+of this interface.
+
+## Build and verify
+
+Run `ci/check.sh` from the fixed checkout to produce the Robot Control SDK,
+Core and managed host source archives. The managed host
+`onboard-robot-control-runtime` uses the Hardware Interface SDK and the
+same-layer Core and SDK. Onboard builds the separate service executable by
+linking the managed host and its chosen Hardware Backend in its locked
+composition.
+
+```rust,ignore
+fn main() -> std::io::Result<()> {
+    onboard_robot_control_runtime::run(
+        Hd1910Profile::validate_endpoints,
+        |hardware: Hd1910Profile, _stop_confirmation| hardware.prepare(),
+        |prepared, deadline| {
+            Ok((
+                Fleet::open(prepared, deadline)?,
+                onboard_robot_control_runtime::read_host_stop,
+            ))
+        },
+        classify_policy,
+        prepare_policies,
+    )
+}
+```
+
+The host decodes the profile once. The assembly receives the typed `hardware`
+section and stop confirmation window and prepares the fleet configuration and
+joint ranges without I/O. Policy qualification exposes the same window through
+`FleetProtection::stop_confirmation`.
+The assembly returns `(Prepared, Vec<(String, JointRange)>)` in the validated
+fleet's result order. Startup checks the configured device endpoints against
+the resolved host paths before taking the instance lock. For HD1910, use `FleetConfig::motors()` to
+produce that order from the configuration passed to the fleet opener.
+The Fleet opener also returns its stop-feedback reader. It samples the same
+device by the supplied protection deadline and returns the batch with its
+time basis. The HD1910 adapter uses the covered axes' host observation ranges.
+A simulated source returns the physical elapsed time of the same new sample.
+The stop reader must not advance physics. It must wait for a new sample whose
+host observations start during the call. Core checks both the elapsed duration
+and sample gaps, including host gaps, before confirming handback.
+The assembly supplies a pure `classify_policy` function returning the
+`ReferenceKind` and whether the typed policy uses the shared setup.
+The Fleet assembly selects `(ReferenceKind::Walk, true)` for Walk and
+`(ReferenceKind::Playback, false)` for Teaching playback.
+Both `check-config` and `serve` require a configured setup exactly when at
+least one policy consumes it. A profile with only non-tracking modes skips
+policy preparation.
+
+For a profile with tracking modes, `serve` calls `prepare_policies` once with the typed
+process setup and the existing absolute startup deadline. Its returned
+closure prepares a `PolicyMode` for each tracking mode using the same
+process resources. The host checks
+the evaluator's layout against the prepared fleet order before calling the
+opener. Core checks the Run Binding before opening the fleet, then checks the
+actual capabilities and policy layout before ordinary admission.
+A discrete-only assembly can derive `Deserialize` for an empty `enum NoPolicy {}`
+and return `|input: NoPolicy| match input {}` from the setup callback.
+
+The separate PTY fixture under `ci/consumer` verifies this host
+through the packaged SDK, the managed CLI, and Control's HD1910 driver.
+
+An assembly that owns one simulation world can run the Fleet and gimbal
+bindings in the same process through `RuntimeHost::embedded`. Pass a separate
+profile to each binding and share one `RuntimeShutdown`. The assembly owns the
+world and requests shutdown if either binding fails. A request made before
+startup prevents ordinary admission. A binding with unresolved effects can
+still publish settlement access with admission closed. Each binding uses
+its configured sockets, instance lock, ledger and deadlines and finishes
+draining and closing its sessions before returning. The gimbal backend opener
+receives its binding's absolute startup deadline.
+
+Modes declare an explicit `scope`. Use `fleet` for full-layout access and
+tracking. Use `joint` for a discrete operation on a single configured joint.
+The existing Acquire request names that joint as its sole resource. Use the
+existing HoldAndEnable, Positions, Query and Release operations with the
+original grant and request numbers. Positions for a joint grant contain just
+the authorized joint. HoldAndEnable requires fresh, stopped, torque-off
+feedback for the authorized joints. Hardware Interface preloads their
+observed positions from the same transaction and feedback batch.
+
+Use `{"joints":{"resources":["left_elbow","right_elbow"]}}` for an explicitly
+configured subset of at least two joints. Core binds the exact set to one
+exclusive Fleet generation. Acquire, discrete Positions and position tracking
+references each cover the set in any order. The policy receives the selected
+feedback and produces positions in their assembly order. Joint conditions for
+scoped tracking must use that same feedback set. HoldAndEnable, ordinary
+Release and original device receipts follow the authorized set.
+
+Walk and posture transitions also accept this joint-set scope. The policy layout
+must match the selected joints in fleet order. Acquire names the entire set;
+entry qualification, enable, position batches and receipts use those joints.
+
+Before acquiring a joint, call `QueryMode` with the configured binding and
+mode. A permitted joint mode returns `Mode.joint_control`, with `limits`
+listing each assembled joint and its inclusive `min_rad` and `max_rad`. The
+board computes `grant_until` using the configured maximum grant duration,
+the source's expiry and the reserved handoff time. A null value means that
+no grant time is available. The deadline is an opaque value from the board's
+clock. Pass it as `Acquire.until`, then use the returned `Granted.until` for
+submissions on that grant. Return to `QueryMode` for a fresh acquisition
+deadline. Retrying an original operation uses its original request, including
+its original deadline. Acquire still decides current availability, and each
+Submit still checks the grant, position limits and feedback budget.
+
+Applications that own their connection can encode a `RequestFrame` before
+their send boundary, call `write_to` within it, and use `read_outcome` afterward.
+The caller supplies deadline-aware I/O and keeps one outstanding request per
+connection. An I/O failure calls for closing the connection and reconciling
+the original number through a new authorized connection.
+
+The independent verification Operator's `--socket /absolute/path session` command keeps one
+authorized SDK connection open across Acquire, Submit, Query and Release. It
+accepts one SDK Request JSON object per input line and emits the corresponding
+Outcome per output line. End of input closes this connection and triggers the
+same grant protection as any other SDK connection loss.
+
+A capture mode declares `scope: {"teaching": {"period": ..., "read_budget": ...}}`.
+Acquire explicitly names the full configured joint layout. Core qualifies
+stopped, torque-off entry, then makes bounded reads of the same fleet while
+the grant is active. The independent feedback endpoint emits
+`TeachingFeedback` with the grant, binding, measured batch timestamps, joint
+coverage, zero-based `sample_index` on the board grid and the per-reader
+sequence. `TeachingEnded` identifies that grant's close time and
+`required_samples`, the number of ticks strictly before the earlier of
+the grant expiry and the actual close boundary.
+Recorder requires the end frame and every sample index from zero through
+`required_samples - 1`, along with its existing coverage checks. A missing
+end frame or a missing sample makes the recording ineligible for playback.
+A capture grant admits no Submit commands. Release and disconnect use the
+existing device handoff.
+
+A Playback mode declares `scope: "fleet"` and selects the Teaching playback
+policy under `tracking.policy`. It acquires its own grant and consumes the
+approved timed positions through the normal Playback submission.
+
+Query the configured capture and playback modes separately with `QueryMode`
+on the authenticated control session. `Mode.teaching_control.kind` identifies
+`Capture` or `Playback`. Pass its `resources` and `grant_until` unchanged
+to Acquire for that mode. A null cutoff means the board has no remaining
+grant window. Core rechecks the resource scope and cutoff at acquisition.
+
+## Managed G474 scope
+
+Use `run_gimbal` for an independent assembled G474 control service. Its
+profile provides the G474 type in `hardware`, separate sockets and ledger,
+and only gimbal modes. The board assembly supplies the
+USB endpoint, identity, firmware, watchdog and receipt capacity and prepares
+the HWI backend with `describe`. Startup does not negotiate a writer.
+`control.device.resource` names the single authorized scope of the process.
+Each gimbal mode supplies `name`, `priority`, `preempts` and a `scope` with
+inclusive `yaw_deg` and `pitch_deg` ranges, `service_period`, `status_budget`
+and `command_budget`.
+The period and status budget must sum to less than the HWI service window.
+The command budget must exceed the verified motion start margin.
+The gimbal binding's existing `max_grant` and `protection_budget` govern
+its lease and STOP settlement.
+
+Use the normal authenticated operator session. `QueryMode` reports
+`Mode.gimbal_control` with the resource, degree bounds and board grant
+cutoff. Acquire names only that resource. Submit
+`{"Gimbal":"Calibrate"}`, `{"Gimbal":"Home"}`,
+`{"Gimbal":{"Relative":{"yaw_deg":0,"pitch_deg":0}}}` or
+`{"Gimbal":"Stop"}`, passing the original grant and its deadline. A new
+hardware session starts uncalibrated. Query the original submission for
+`GimbalSubmitted` and the original Release or Acquire for the confirmed
+STOP or unresolved handoff. Gimbal feedback carries the firmware status
+and the qualified yaw, pitch and yaw velocity on the separate observation
+socket. The service loop schedules the existing device owner at the due
+time reported by HWI and caps status reads at its absolute renewal cutoff.
+If that cutoff is missed, the loop closes the grant after the current
+device owner confirms it still applies.
+
+After an interrupted process or loss of the hardware session, the affected
+gimbal grant stays isolated.
+An authorized Release of the original grant can negotiate a fresh
+stop-only recovery session on the same USB identity and confirm physical
+handoff. Startup, ordinary submission, and status reads never negotiate
+that recovery session. Existing command receipts keep the original device
+generation. An unresolved Release can be retried with a new operation
+number after the cause is corrected.
+
+### Initial posture and bounded motion receipts
+
+A velocity policy requires a `WalkEntry` in `Runtime::load` before the mode
+is published. Its joint centre comes from the
+loaded model's HOME in the verified fleet layout. The assembly supplies the
+projected-gravity centre and allowed gravity, joint and angular-speed errors.
+The Core uses the same policy qualification during Acquire and on the
+stopped device batch used for HoldAndEnable. The final HWI admission also
+checks the same authorization and the freshness of the captured body evidence.
+
+The original bounded plan disposition becomes queryable after its slot
+outcomes are committed and the Core has closed command admission. Physical
+protection and handback continue under that same authorization. Query the
+original Acquire or Release to confirm handback independently.

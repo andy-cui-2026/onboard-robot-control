@@ -1,0 +1,2121 @@
+// SPDX-FileCopyrightText: 2026 mimicverse.ai
+// SPDX-License-Identifier: GPL-3.0-only
+
+use onboard_hardware_sdk::{
+    Adoption, CommandBackend, HardwareBackend, Transaction, Transmission,
+    joint::{self, FleetCommand, FleetControl, FleetReceipt, FleetRevocation},
+};
+use onboard_robot_control_core::{
+    BodyFeedback, Core, DeviceBinding, FleetBinding, FleetHandbackNotice, FleetMode, FleetScope,
+    FleetStopConfirmation, FleetStopTime, JointRange, MissingCandidate, Mode, ModeScope,
+    ObservationPermit, PolicyMode, PrefixEvidence, ReferenceInput, RunBinding, RunConfig, Source,
+    SourceRole, TrackingMode, TransitionInput, WalkAcceleration, WalkInput, read_host_stop,
+};
+use onboard_robot_control_sdk::{
+    BodyObservation, BodyVelocity, Client, Command, ControlPolicy, Deadline, ExecutionBinding,
+    FragmentOutput, JointFeedback, Kind, ManagedState, Management, Observation, Operation, Outcome,
+    PolicyObservation, PolicyReference, PolicySnapshot, PolicyState, PrefixRequirement,
+    ReleaseTarget, Request, RequestFrame, TransitionSchedule, WaitCondition, read_outcome,
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt, io,
+    num::NonZeroUsize,
+    os::unix::{
+        fs::{DirBuilderExt, MetadataExt},
+        net::UnixStream,
+    },
+    path::Path,
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+const PERIOD: Duration = Duration::from_millis(20);
+const ADOPTION_MARGIN: Duration = Duration::from_millis(1);
+const MODES: [&str; 4] = ["walk-up", "descent", "walk-down", "rise"];
+const SETTLEMENT: &str = "settlement";
+
+fn authorized_modes() -> BTreeSet<String> {
+    MODES
+        .into_iter()
+        .chain([SETTLEMENT])
+        .map(str::to_owned)
+        .collect()
+}
+
+struct Policy(bool);
+
+#[derive(Default)]
+struct SequentialPolicyState(u64);
+
+impl PolicyState for SequentialPolicyState {
+    fn advance(&mut self, observation: PolicyObservation<'_>, _: &mut [f64]) -> io::Result<()> {
+        if self.0 != observation.sequence {
+            return Err(io::Error::other(
+                "fixture policy observation is not consecutive",
+            ));
+        }
+        self.0 += 1;
+        Ok(())
+    }
+}
+
+fn sequential_policy_state() -> Box<dyn PolicyState> {
+    Box::<SequentialPolicyState>::default()
+}
+
+impl ControlPolicy for Policy {
+    fn transition_schedule(&self) -> Option<TransitionSchedule> {
+        self.0.then_some(TransitionSchedule {
+            period: PERIOD,
+            slots: 2.try_into().unwrap(),
+        })
+    }
+
+    fn support_tail_slots(&self) -> Option<std::num::NonZeroU32> {
+        2.try_into().ok()
+    }
+
+    fn qualify_entry(&self, feedback: &dyn JointFeedback, _: BodyObservation) -> io::Result<()> {
+        if self.0 && feedback.sample(0).unwrap().position_rad > 0.5 {
+            return Err(io::Error::other(
+                "continuation joint is outside the entry window",
+            ));
+        }
+        Ok(())
+    }
+
+    fn evaluate(
+        &self,
+        snapshot: PolicySnapshot<'_>,
+        output: &mut FragmentOutput<'_>,
+    ) -> io::Result<()> {
+        let sample = snapshot.observation.feedback.sample(0).unwrap();
+        assert_eq!(snapshot.observation.feedback.joint_count(), 2);
+        let step = output.step(0).unwrap();
+        let position = match snapshot.observation.reference {
+            PolicyReference::Transition { elapsed } if elapsed == PERIOD * 2 => 0.25,
+            _ => sample.position_rad + 0.01,
+        };
+        step.positions_rad.fill(position);
+        step.raw_action.fill(0.0);
+        *step.prefix = Some(PrefixRequirement::Any);
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct State {
+    generation: u64,
+    torque: bool,
+    enables: usize,
+    revokes: usize,
+    retired: usize,
+    last_write_ns: u64,
+    writes: Vec<(Transaction, f64)>,
+    admission_attempts: Vec<Transaction>,
+    admission_checks: Vec<Transaction>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PauseAt {
+    Read,
+    Admission,
+    Adopted,
+    BeforeRevoke,
+}
+
+#[derive(Default)]
+struct PausedCycle {
+    next: Option<PauseAt>,
+    reached: bool,
+    resume: bool,
+}
+
+type StopFeedbackOverride = fn(&mut joint::Batch);
+
+#[derive(Clone, Default)]
+struct DeviceState {
+    operations: Arc<Mutex<State>>,
+    revoked: Arc<Condvar>,
+    sequential_policy: bool,
+    admission_interleave: bool,
+    fail_initial_cycle: Arc<AtomicBool>,
+    manual_acceleration: Option<WalkAcceleration>,
+    uncertain_enable: Arc<AtomicBool>,
+    displaced: Arc<AtomicBool>,
+    faulted: Arc<AtomicBool>,
+    moving_after_stop: Arc<AtomicBool>,
+    stop_feedback: Arc<Mutex<Option<StopFeedbackOverride>>>,
+    paused: Arc<(Mutex<PausedCycle>, Condvar)>,
+}
+
+#[derive(Debug)]
+struct InitialCycleError;
+
+impl fmt::Display for InitialCycleError {
+    fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result {
+        panic!("manual diagnostic must not format the provider error")
+    }
+}
+
+impl std::error::Error for InitialCycleError {}
+
+impl DeviceState {
+    fn pause_at(&self, point: PauseAt) {
+        let (paused, _) = &*self.paused;
+        paused.lock().unwrap().next = Some(point);
+    }
+
+    fn pause_cycle(&self, point: PauseAt) {
+        let (paused, signal) = &*self.paused;
+        let mut paused = paused.lock().unwrap();
+        if paused.next != Some(point) {
+            return;
+        }
+        paused.next = None;
+        paused.reached = true;
+        signal.notify_one();
+        let (guard, timed_out) = signal
+            .wait_timeout_while(paused, Duration::from_secs(1), |pause| !pause.resume)
+            .unwrap();
+        drop(guard);
+        assert!(
+            !timed_out.timed_out(),
+            "stop did not release the fixture cycle"
+        );
+    }
+
+    fn wait_for_pause(&self) {
+        let (paused, signal) = &*self.paused;
+        let (guard, timed_out) = signal
+            .wait_timeout_while(paused.lock().unwrap(), Duration::from_secs(1), |pause| {
+                !pause.reached
+            })
+            .unwrap();
+        drop(guard);
+        assert!(
+            !timed_out.timed_out(),
+            "cycle did not reach the stop interleave"
+        );
+    }
+
+    fn resume(&self) {
+        let (paused, signal) = &*self.paused;
+        paused.lock().unwrap().resume = true;
+        signal.notify_one();
+    }
+
+    fn wait_for_revoke(&self) {
+        let (state, _) = self
+            .revoked
+            .wait_timeout_while(
+                self.operations.lock().unwrap(),
+                Duration::from_secs(1),
+                |state| state.revokes == 0,
+            )
+            .unwrap();
+        assert_eq!(state.revokes, 1);
+    }
+}
+
+impl FleetRevocation for DeviceState {
+    fn revoke(&self, generation: u64, _: Instant) -> io::Result<()> {
+        self.pause_cycle(PauseAt::BeforeRevoke);
+        let mut state = self.operations.lock().unwrap();
+        assert_eq!(state.generation, generation);
+        state.torque = false;
+        state.revokes += 1;
+        self.revoked.notify_all();
+        Ok(())
+    }
+
+    fn revoke_all(&self, generation: u64, end: Instant) -> io::Result<()> {
+        self.revoke(generation, end)
+    }
+}
+
+struct Fleet {
+    state: DeviceState,
+    body: Arc<BodyFeedback>,
+    layout: Arc<joint::Binding>,
+    receipts: BTreeMap<Transaction, FleetReceipt>,
+    prepared: Option<(Transaction, Instant)>,
+}
+
+fn fixture_stop_read(fleet: &mut Fleet, end: Instant) -> io::Result<(joint::Batch, FleetStopTime)> {
+    let (mut batch, time) = read_host_stop(fleet, end)?;
+    if let Some(override_feedback) = *fleet.state.stop_feedback.lock().unwrap() {
+        override_feedback(&mut batch);
+    }
+    Ok((batch, time))
+}
+
+impl HardwareBackend for Fleet {
+    type Capabilities = joint::Binding;
+    type Observation = joint::Batch;
+
+    fn capabilities(&self) -> &joint::Binding {
+        &self.layout
+    }
+
+    fn read(&mut self, _: Instant) -> io::Result<joint::Batch> {
+        let observed = Instant::now();
+        self.body.publish(Some(BodyObservation {
+            angular_velocity_rad_per_s: [0.0; 3],
+            projected_gravity: [0.0, 0.0, -1.0],
+            first_observed: observed,
+            last_observed: observed,
+        }))?;
+        let state = self.state.operations.lock().unwrap();
+        let velocity = if !state.torque && self.state.moving_after_stop.load(Ordering::Acquire) {
+            1.0
+        } else {
+            0.0
+        };
+        let position = if self.state.displaced.load(Ordering::Acquire) {
+            0.7
+        } else {
+            0.1
+        };
+        Ok(joint::Batch {
+            binding: Arc::clone(&self.layout),
+            started_at: observed,
+            finished_at: observed,
+            synchronized: true,
+            samples: self
+                .layout
+                .joints
+                .iter()
+                .map(|joint| {
+                    (
+                        joint.id,
+                        Ok(joint::Feedback {
+                            torque_enabled: joint.id < 3 && state.torque,
+                            alarm: false,
+                            first_observed_at: observed,
+                            last_observed_at: observed,
+                            position_rad: Some(position),
+                            velocity_rad_per_s: Some(velocity),
+                        }),
+                    )
+                })
+                .collect(),
+        })
+    }
+}
+
+impl CommandBackend for Fleet {
+    type Command = FleetCommand;
+    type Receipt = FleetReceipt;
+
+    fn acquire(&mut self, _: Instant) -> io::Result<u64> {
+        let mut state = self.state.operations.lock().unwrap();
+        state.generation += 1;
+        Ok(state.generation)
+    }
+
+    fn submit(
+        &mut self,
+        tx: Transaction,
+        command: FleetCommand,
+        end: Instant,
+    ) -> io::Result<FleetReceipt> {
+        self.submit_guarded(tx, command, end, || Ok(()))
+    }
+
+    fn query(&mut self, tx: Transaction) -> Option<&FleetReceipt> {
+        self.receipts.get(&tx)
+    }
+
+    fn revoke(&mut self, generation: u64, end: Instant) -> io::Result<()> {
+        self.state.revoke(generation, end)
+    }
+}
+
+impl FleetControl for Fleet {
+    type Revocation = DeviceState;
+
+    fn revocation(&self) -> DeviceState {
+        self.state.clone()
+    }
+
+    fn acquire_joints(&mut self, ids: &[u8], end: Instant) -> io::Result<u64> {
+        assert_eq!(ids, &[1, 2]);
+        self.acquire(end)
+    }
+
+    fn require_receipt_capacity(
+        &self,
+        generation: u64,
+        count: NonZeroUsize,
+        _: Instant,
+    ) -> io::Result<()> {
+        assert_eq!(generation, self.state.operations.lock().unwrap().generation);
+        assert!(count.get() == 3 || count.get() > 8);
+        Ok(())
+    }
+
+    fn read_cycle(
+        &mut self,
+        tx: Transaction,
+        _: &[u8],
+        end: Instant,
+    ) -> io::Result<Arc<joint::Batch>> {
+        if self.state.fail_initial_cycle.load(Ordering::Acquire) {
+            return Err(io::Error::other(InitialCycleError));
+        }
+        if self.state.faulted.load(Ordering::Acquire) {
+            return Err(io::Error::other("feedback unavailable"));
+        }
+        assert!(self.prepared.replace((tx, end)).is_none());
+        self.state.pause_cycle(PauseAt::Read);
+        self.read(end).map(Arc::new)
+    }
+
+    fn discard_cycle(&mut self, tx: Transaction) {
+        if self.prepared.is_some_and(|(prepared, _)| prepared == tx) {
+            self.prepared = None;
+        }
+    }
+
+    fn retire_cycle_receipt(&mut self, tx: Transaction) -> io::Result<()> {
+        let receipt = self
+            .receipts
+            .remove(&tx)
+            .expect("retirement needs original receipt");
+        assert!(
+            receipt
+                .axes
+                .iter()
+                .all(|axis| axis.adoption == Adoption::Adopted)
+        );
+        self.state.operations.lock().unwrap().retired += 1;
+        Ok(())
+    }
+
+    fn submit_guarded<G>(
+        &mut self,
+        tx: Transaction,
+        command: FleetCommand,
+        end: Instant,
+        guard: impl FnOnce() -> io::Result<G>,
+    ) -> io::Result<FleetReceipt> {
+        assert_eq!(self.prepared, Some((tx, end)));
+        if self.state.admission_interleave && matches!(&command, FleetCommand::Positions(_)) {
+            self.state
+                .operations
+                .lock()
+                .unwrap()
+                .admission_attempts
+                .push(tx);
+            self.state.pause_cycle(PauseAt::Admission);
+            if Instant::now() >= end {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            self.state
+                .operations
+                .lock()
+                .unwrap()
+                .admission_checks
+                .push(tx);
+        }
+        let gate = guard()?;
+        if self.state.admission_interleave && Instant::now() >= end {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        self.prepared = None;
+        let mut state = self.state.operations.lock().unwrap();
+        assert_eq!(state.generation, tx.generation);
+        let adoption = if matches!(&command, FleetCommand::HoldAndEnable)
+            && self.state.uncertain_enable.load(Ordering::Acquire)
+        {
+            Adoption::Unknown
+        } else {
+            Adoption::Adopted
+        };
+        let receipt = FleetReceipt {
+            transaction: tx,
+            axes: (1..=2)
+                .map(|id| joint::AxisReceipt {
+                    id,
+                    transmission: Transmission::Sent,
+                    adoption,
+                    observed_at: Instant::now(),
+                    evidence: "fixture adoption".into(),
+                })
+                .collect(),
+        };
+        assert!(self.receipts.insert(tx, receipt.clone()).is_none());
+        drop(gate);
+        match command {
+            FleetCommand::HoldAndEnable => {
+                state.torque = true;
+                state.enables += 1;
+            }
+            FleetCommand::Positions(goals) => {
+                assert!(state.torque);
+                assert_eq!(goals.iter().map(|goal| goal.id).collect::<Vec<_>>(), [1, 2]);
+                state.writes.push((tx, goals[0].position_rad));
+                state.last_write_ns = onboard_robot_control_sdk::monotonic_ns();
+            }
+        }
+        drop(state);
+        self.state.pause_cycle(PauseAt::Adopted);
+        Ok(receipt)
+    }
+}
+
+fn layout() -> Arc<joint::Binding> {
+    Arc::new(joint::Binding {
+        joints: (1..=3)
+            .map(|id| joint::Joint {
+                id,
+                name: format!("joint-{id}"),
+                position_limits_rad: Some([-1.0, 1.0]),
+                identified: true,
+            })
+            .collect(),
+    })
+}
+
+fn resources() -> Vec<String> {
+    vec!["joint-1".into(), "joint-2".into()]
+}
+
+fn open(
+    path: &Path,
+    state: DeviceState,
+    notice: Option<Arc<FleetHandbackNotice>>,
+) -> (Arc<Core<Fleet>>, Arc<BodyFeedback>) {
+    let body = Arc::new(BodyFeedback::new(0.01).unwrap());
+    let layout = layout();
+    let mut modes = MODES
+        .iter()
+        .enumerate()
+        .map(|(index, name)| {
+            let transition = index % 2 != 0;
+            let max_observation_age = Duration::from_millis(80);
+            let max_observation_span = max_observation_age;
+            let body = Arc::clone(&body);
+            Mode {
+                name: (*name).into(),
+                priority: 1,
+                preempts: BTreeSet::new(),
+                scope: ModeScope::Fleet(FleetMode {
+                    scope: FleetScope::Joints(resources()),
+                    synchronized_feedback: true,
+                    tracking: Some(Box::new(TrackingMode {
+                        slots: 2.try_into().unwrap(),
+                        period: PERIOD,
+                        startup_timeout: Duration::from_millis(500),
+                        cycle_budget: PERIOD,
+                        policy: PolicyMode {
+                            input: if transition {
+                                ReferenceInput::Transition(TransitionInput {
+                                    body,
+                                    max_observation_age,
+                                    max_observation_span,
+                                })
+                            } else {
+                                ReferenceInput::Walk(WalkInput {
+                                    forward_m_per_s: -1.0..=1.0,
+                                    lateral_m_per_s: -1.0..=1.0,
+                                    yaw_rad_per_s: -1.0..=1.0,
+                                    manual_acceleration: state.manual_acceleration,
+                                    body,
+                                    max_observation_age,
+                                    max_observation_span,
+                                })
+                            },
+                            evaluator: Arc::new(Policy(transition)),
+                            new_state: if state.sequential_policy {
+                                Some(Box::new(sequential_policy_state))
+                            } else {
+                                None
+                            },
+                            snapshot_words: 0,
+                            action_words: 1,
+                            horizon: 1.try_into().unwrap(),
+                            workers: 1.try_into().unwrap(),
+                            submission_budget: Duration::from_millis(3),
+                            prefix_evidence: PrefixEvidence::Adoption,
+                            missing: MissingCandidate::Protect,
+                        },
+                    })),
+                }),
+            }
+        })
+        .collect::<Vec<_>>();
+    modes.push(Mode {
+        name: SETTLEMENT.into(),
+        priority: 1,
+        preempts: BTreeSet::new(),
+        scope: ModeScope::Fleet(FleetMode {
+            scope: FleetScope::Joints(resources()),
+            synchronized_feedback: true,
+            tracking: None,
+        }),
+    });
+    let config = RunConfig {
+        identity: "fixture".into(),
+        device: DeviceBinding::Fleet(FleetBinding {
+            locomotion_session: true,
+            joints: layout
+                .joints
+                .iter()
+                .map(|joint| {
+                    (
+                        joint.name.clone(),
+                        JointRange {
+                            device_id: joint.id,
+                            min_rad: -1.0,
+                            max_rad: 1.0,
+                        },
+                    )
+                })
+                .collect(),
+            max_feedback_age: Duration::from_millis(75),
+            max_sample_span: Duration::from_millis(5),
+            adoption_margin: ADOPTION_MARGIN,
+            stopped_velocity_rad_per_s: 0.05,
+            stop_confirmation: FleetStopConfirmation {
+                minimum_duration: Duration::from_millis(3),
+                max_sample_gap: Duration::from_millis(90),
+            },
+        }),
+        sources: [(
+            std::fs::metadata(path.parent().unwrap()).unwrap().uid(),
+            Source {
+                identity: "fixture-skill".into(),
+                generation: 1,
+                role: SourceRole::SkillRuntime,
+                modes: authorized_modes(),
+            },
+        )]
+        .into(),
+        modes,
+        observation_readers: 1,
+        max_grant: Duration::from_secs(5),
+        protection_budget: Duration::from_millis(200),
+    };
+    let binding = RunBinding {
+        config,
+        valid_for: Duration::from_secs(20),
+        reclaim_after: Duration::from_secs(20),
+    };
+    let open = || {
+        Ok((
+            Fleet {
+                state,
+                body: Arc::clone(&body),
+                layout,
+                receipts: BTreeMap::new(),
+                prepared: None,
+            },
+            fixture_stop_read as onboard_robot_control_core::FleetStopRead<Fleet>,
+        ))
+    };
+    let core = Core::open_managed_fleet(binding, path, open, notice, true).unwrap();
+    (core, body)
+}
+
+fn session(core: &Arc<Core<Fleet>>) -> (UnixStream, thread::JoinHandle<io::Result<()>>) {
+    session_with_claim(
+        core,
+        &execution_claim(Deadline::after(Duration::from_secs(10)).unwrap()),
+    )
+}
+
+fn execution_claim(until: Deadline) -> ExecutionBinding {
+    ExecutionBinding {
+        run_binding: "fixture".into(),
+        execution: "execution".into(),
+        step: "control".into(),
+        target_revision: 1,
+        modes: authorized_modes(),
+        until,
+    }
+}
+
+fn session_with_claim(
+    core: &Arc<Core<Fleet>>,
+    claim: &ExecutionBinding,
+) -> (UnixStream, thread::JoinHandle<io::Result<()>>) {
+    let (client, server) = UnixStream::pair().unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let core = Arc::clone(core);
+    let worker = thread::spawn(move || core.serve_execution(server, Duration::from_secs(1)));
+    Client::bind_execution(client.try_clone().unwrap(), claim).unwrap();
+    (client, worker)
+}
+
+fn call(client: &mut UnixStream, request: Request) -> Outcome {
+    RequestFrame::encode(&request)
+        .unwrap()
+        .write_to(client)
+        .unwrap();
+    read_outcome(client).unwrap()
+}
+
+fn query(client: &mut UnixStream, kind: Kind, number: u64) -> Outcome {
+    call(client, Request::Query(Operation { kind, number }))
+}
+
+fn wait(mut sample: impl FnMut() -> Option<Outcome>) -> Outcome {
+    let end = Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Some(outcome) = sample() {
+            return outcome;
+        }
+        assert!(Instant::now() < end, "outcome did not settle");
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn acquire_manual(owner: &mut UnixStream) -> (u64, u64) {
+    acquire_manual_mode(
+        owner,
+        MODES[0],
+        Deadline::after(Duration::from_millis(300)).unwrap(),
+    )
+}
+
+fn acquire_manual_request(number: u64, modes: Vec<String>, until: Deadline) -> Request {
+    Request::AcquireManualLocomotion {
+        number,
+        binding: "fixture".into(),
+        modes,
+        resources: resources(),
+        until,
+    }
+}
+
+fn acquire_manual_mode(owner: &mut UnixStream, mode: &str, until: Deadline) -> (u64, u64) {
+    let opened = call(owner, acquire_manual_request(1, vec![mode.into()], until));
+    let Outcome::ManualLocomotionGranted {
+        grant,
+        device_generation,
+        ..
+    } = opened
+    else {
+        panic!("{opened:?}");
+    };
+    (grant, device_generation)
+}
+
+fn manual_enable(grant: u64, number: u64) -> Request {
+    Request::Submit {
+        number,
+        grant,
+        command: Command::HoldAndEnable,
+        until: Deadline::after(Duration::from_millis(100)).unwrap(),
+    }
+}
+
+fn manual_motion(grant: u64, number: u64, command: Command) -> Request {
+    Request::Submit {
+        number,
+        grant,
+        command,
+        until: Deadline::after(Duration::from_secs(1)).unwrap(),
+    }
+}
+
+fn manual_walk(mode: &str, speed: f64) -> Command {
+    Command::WalkVelocity {
+        mode: mode.into(),
+        velocity: BodyVelocity {
+            forward_m_per_s: speed,
+            lateral_m_per_s: 0.0,
+            yaw_rad_per_s: 0.0,
+        },
+    }
+}
+
+#[test]
+fn configured_manual_rates_apply_to_adopted_motion_and_zero_is_immediate() {
+    let root = std::env::temp_dir().join(format!("rc-manual-acceleration-{}", std::process::id()));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&root)
+        .unwrap();
+    let state = DeviceState {
+        manual_acceleration: Some(WalkAcceleration {
+            forward_m_per_s2: 0.1,
+            lateral_m_per_s2: 0.05,
+            yaw_rad_per_s2: 0.25,
+        }),
+        ..DeviceState::default()
+    };
+    let (core, _) = open(&root.join("control.sqlite"), state, None);
+    let (mut owner, owner_thread) = session_with_claim(
+        &core,
+        &execution_claim(Deadline::after(Duration::from_secs(3)).unwrap()),
+    );
+    let (grant, generation) = acquire_manual(&mut owner);
+    assert!(matches!(
+        call(&mut owner, manual_enable(grant, 1)),
+        Outcome::Submitted { .. }
+    ));
+    let requested = BodyVelocity {
+        forward_m_per_s: 0.3,
+        lateral_m_per_s: -0.005,
+        yaw_rad_per_s: 0.25,
+    };
+    let zero = BodyVelocity {
+        forward_m_per_s: 0.0,
+        lateral_m_per_s: 0.0,
+        yaw_rad_per_s: 0.0,
+    };
+    for (number, velocity, expected) in [
+        (2, requested, [0.002, -0.001, 0.005]),
+        (3, zero, [0.0, 0.0, 0.0]),
+        (4, requested, [0.002, -0.001, 0.005]),
+    ] {
+        assert_eq!(
+            call(
+                &mut owner,
+                manual_motion(
+                    grant,
+                    number,
+                    Command::WalkVelocity {
+                        mode: MODES[0].into(),
+                        velocity,
+                    }
+                )
+            ),
+            Outcome::Pending
+        );
+        let outcome = wait(|| {
+            let result = query(&mut owner, Kind::Submit, number);
+            (result != Outcome::Pending).then_some(result)
+        });
+        let Outcome::ManualMotionAdopted(first) = outcome else {
+            panic!("{outcome:?}")
+        };
+        assert_eq!(first.transaction.generation, generation);
+        let adopted = first.commanded_velocity.unwrap();
+        let actual = [
+            adopted.forward_m_per_s,
+            adopted.lateral_m_per_s,
+            adopted.yaw_rad_per_s,
+        ];
+        assert!(
+            actual
+                .into_iter()
+                .zip(expected)
+                .all(|(value, target)| (value - target).abs() < 1e-12),
+            "adopted manual command {actual:?}, expected {expected:?}"
+        );
+    }
+    let closed = call(
+        &mut owner,
+        Request::Release {
+            number: 1,
+            target: ReleaseTarget::Grant(grant),
+        },
+    );
+    assert!(
+        matches!(closed, Outcome::Closed { handed_back: true, device_generation: Some(actual), .. }
+        if actual == generation)
+    );
+    drop(owner);
+    owner_thread.join().unwrap().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn manual_locomotion_stays_on_one_writer_and_retires_only_confirmed_cycles() {
+    let root = std::env::temp_dir().join(format!("rc-manual-locomotion-{}", std::process::id()));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&root)
+        .unwrap();
+    let state = DeviceState {
+        sequential_policy: true,
+        ..DeviceState::default()
+    };
+    let notice = Arc::new(FleetHandbackNotice::default());
+    let (core, _) = open(
+        &root.join("control.sqlite"),
+        state.clone(),
+        Some(Arc::clone(&notice)),
+    );
+    let (mut owner, owner_thread) = session(&core);
+    let (mut reader, reader_thread) = session(&core);
+    let multi = acquire_manual_request(
+        90,
+        vec![MODES[0].into(), MODES[2].into()],
+        Deadline::after(Duration::from_millis(300)).unwrap(),
+    );
+    assert!(matches!(call(&mut owner, multi), Outcome::Denied(_)));
+    assert_eq!(state.operations.lock().unwrap().generation, 0);
+    let (grant, device_generation) = acquire_manual(&mut owner);
+    let enable = manual_enable(grant, 1);
+    let enabled = call(&mut owner, enable.clone());
+    assert!(matches!(
+        &enabled, Outcome::Submitted { transaction, axes }
+        if transaction.generation == device_generation
+            && axes.iter().all(|axis| axis.adoption == onboard_robot_control_sdk::Adoption::Adopted)
+    ));
+    assert_eq!(call(&mut owner, enable), enabled);
+    assert_eq!(
+        call(&mut owner, manual_enable(grant, 10)),
+        Outcome::Denied("invalid discrete command for mode".into())
+    );
+    assert_eq!(state.operations.lock().unwrap().enables, 1);
+
+    let walk = |speed| Command::WalkVelocity {
+        mode: MODES[0].into(),
+        velocity: BodyVelocity {
+            forward_m_per_s: speed,
+            lateral_m_per_s: -speed,
+            yaw_rad_per_s: speed,
+        },
+    };
+    let apply = |owner: &mut UnixStream, number, command| {
+        call(owner, manual_motion(grant, number, command))
+    };
+    let read_submit = |reader: &mut UnixStream, number| {
+        wait(|| {
+            let outcome = query(reader, Kind::Submit, number);
+            (outcome != Outcome::Pending).then_some(outcome)
+        })
+    };
+    assert_eq!(apply(&mut owner, 2, walk(0.2)), Outcome::Pending);
+    let first = read_submit(&mut reader, 2);
+    assert!(matches!(&first, Outcome::ManualMotionAdopted(adopted)
+        if adopted.transaction.generation == device_generation && adopted.commanded_velocity.unwrap().forward_m_per_s == 0.2));
+    thread::sleep(Duration::from_millis(360));
+    assert!(state.operations.lock().unwrap().retired >= 8);
+    assert_eq!(apply(&mut owner, 3, walk(0.0)), Outcome::Pending);
+    assert!(
+        matches!(read_submit(&mut reader, 3), Outcome::ManualMotionAdopted(adopted)
+        if adopted.transaction.generation == device_generation && adopted.commanded_velocity == Some(BodyVelocity {
+            forward_m_per_s: 0.0, lateral_m_per_s: 0.0, yaw_rad_per_s: 0.0
+        }))
+    );
+    assert_eq!(query(&mut reader, Kind::Submit, 2), first);
+    let status = wait(|| {
+        let status = call(&mut reader, Request::QueryLocomotion { number: 1 });
+        matches!(&status, Outcome::ManualLocomotionStatus(view)
+            if view.phase == onboard_robot_control_sdk::ManualLocomotionPhase::Supporting
+                && view.last_adoption.as_ref().is_some_and(|adopted| adopted.number == 3))
+        .then_some(status)
+    });
+    assert!(matches!(&status, Outcome::ManualLocomotionStatus(view)
+        if view.mode == MODES[0] && view.grant == grant && view.device_generation == device_generation));
+
+    assert!(matches!(
+        apply(&mut owner, 4, manual_walk(MODES[2], 0.2)),
+        Outcome::Denied(_)
+    ));
+    assert_eq!(apply(&mut owner, 5, walk(0.3)), Outcome::Pending);
+    assert!(
+        matches!(read_submit(&mut reader, 5), Outcome::ManualMotionAdopted(adopted)
+        if adopted.transaction.generation == device_generation
+            && adopted.commanded_velocity.unwrap().forward_m_per_s == 0.3)
+    );
+
+    drop(owner);
+    owner_thread.join().unwrap().unwrap();
+    let closed = wait(|| {
+        let out = query(&mut reader, Kind::Acquire, 1);
+        matches!(out, Outcome::Closed { .. }).then_some(out)
+    });
+    assert!(matches!(closed, Outcome::Closed {
+        handed_back: true, device_generation: Some(generation), ..
+    } if generation == device_generation));
+    assert_eq!(state.operations.lock().unwrap().revokes, 1);
+    assert_eq!(notice.generation(), None);
+    drop(reader);
+    reader_thread.join().unwrap().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn out_of_range_cancel_keeps_the_owning_writer_live() {
+    let root = std::env::temp_dir().join(format!("rc-cancel-range-{}", std::process::id()));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&root)
+        .unwrap();
+    let state = DeviceState::default();
+    let notice = Arc::new(FleetHandbackNotice::default());
+    let (core, _) = open(
+        &root.join("control.sqlite"),
+        state.clone(),
+        Some(Arc::clone(&notice)),
+    );
+    let (mut owner, owner_thread) = session(&core);
+    let (grant, generation) = acquire_manual(&mut owner);
+    assert!(matches!(
+        call(&mut owner, manual_enable(grant, 1)),
+        Outcome::Submitted { .. }
+    ));
+    let update = |owner: &mut UnixStream, number, velocity| {
+        assert_eq!(
+            call(
+                owner,
+                manual_motion(grant, number, manual_walk(MODES[0], velocity))
+            ),
+            Outcome::Pending
+        );
+        let receipt = wait(|| {
+            let receipt = query(owner, Kind::Submit, number);
+            (receipt != Outcome::Pending).then_some(receipt)
+        });
+        assert!(matches!(&receipt, Outcome::ManualMotionAdopted(adoption)
+            if adoption.transaction.generation == generation
+                && adoption.commanded_velocity.unwrap().forward_m_per_s == velocity));
+    };
+    update(&mut owner, 2, 0.2);
+    let cancel = |number, target| Request::Release {
+        number,
+        target: ReleaseTarget::CancelLocomotion(target),
+    };
+    assert_eq!(
+        call(&mut owner, cancel(1, u64::MAX)),
+        Outcome::Denied("cancel requires the original manual Skill grant".into())
+    );
+    update(&mut owner, 3, 0.3);
+    assert_eq!(state.operations.lock().unwrap().revokes, 0);
+    assert_eq!(notice.generation(), None);
+
+    let request = cancel(2, grant);
+    let closed = call(&mut owner, request.clone());
+    assert!(matches!(&closed, Outcome::Closed {
+        grant: actual_grant, device_generation: Some(actual_generation), handed_back: true, ..
+    } if *actual_grant == grant && *actual_generation == generation));
+    assert_eq!(query(&mut owner, Kind::Release, 2), closed);
+    assert_eq!(query(&mut owner, Kind::Acquire, 1), closed);
+    assert_eq!(notice.generation(), Some(generation));
+    assert_eq!(call(&mut owner, request), closed);
+    assert_eq!(state.operations.lock().unwrap().revokes, 1);
+    drop(owner);
+    owner_thread.join().unwrap().unwrap();
+    core.drain().unwrap();
+    core.join_workers().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn manual_transition_runs_once_and_holds_the_selected_terminal_reference() {
+    let root = std::env::temp_dir().join(format!("rc-manual-transition-{}", std::process::id()));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&root)
+        .unwrap();
+    let state = DeviceState {
+        sequential_policy: true,
+        ..DeviceState::default()
+    };
+    let (core, _) = open(&root.join("control.sqlite"), state.clone(), None);
+    let (mut owner, owner_thread) = session(&core);
+    let (grant, generation) = acquire_manual_mode(
+        &mut owner,
+        MODES[1],
+        Deadline::after(Duration::from_millis(300)).unwrap(),
+    );
+    assert!(matches!(
+        call(&mut owner, manual_enable(grant, 1)),
+        Outcome::Submitted { .. }
+    ));
+    let transition = || Command::SelectTransition {
+        mode: MODES[1].into(),
+    };
+    let request = manual_motion(grant, 2, transition());
+    assert_eq!(call(&mut owner, request.clone()), Outcome::Pending);
+    let (mut waiter, wait_thread) = session(&core);
+    let finished = call(
+        &mut waiter,
+        Request::Wait {
+            operation: Operation {
+                kind: Kind::Submit,
+                number: 2,
+            },
+            condition: WaitCondition::TransitionFinished,
+            until: Deadline::after(Duration::from_secs(2)).unwrap(),
+        },
+    );
+    let Outcome::ManualTransitionFinished {
+        terminal_transaction,
+        ..
+    } = &finished
+    else {
+        panic!("Expected the original transition end: {finished:?}");
+    };
+    assert_eq!(terminal_transaction.generation, generation);
+    drop(waiter);
+    wait_thread.join().unwrap().unwrap();
+    assert_eq!(call(&mut owner, request), finished);
+    assert_eq!(
+        call(&mut owner, manual_motion(grant, 3, transition())),
+        Outcome::Pending
+    );
+    wait(|| {
+        let outcome = query(&mut owner, Kind::Submit, 3);
+        matches!(&outcome, Outcome::Denied(_)).then_some(outcome)
+    });
+    assert!(matches!(
+        call(
+            &mut owner,
+            manual_motion(grant, 4, manual_walk(MODES[1], 0.0))
+        ),
+        Outcome::Denied(_)
+    ));
+    wait(|| {
+        let outcome = call(&mut owner, Request::QueryLocomotion { number: 1 });
+        matches!(&outcome, Outcome::ManualLocomotionStatus(view)
+            if view.phase == onboard_robot_control_sdk::ManualLocomotionPhase::Supporting
+                && view.mode == MODES[1] && view.device_generation == generation
+                && view.last_adoption.as_ref().is_some_and(|receipt| receipt.number == 2
+                    && receipt.transaction.request > terminal_transaction.request))
+        .then_some(outcome)
+    });
+    assert!(
+        state
+            .operations
+            .lock()
+            .unwrap()
+            .writes
+            .iter()
+            .any(
+                |(transaction, position)| transaction.request > terminal_transaction.request
+                    && *position == 0.25
+            )
+    );
+    let terminal_position = state
+        .operations
+        .lock()
+        .unwrap()
+        .writes
+        .iter()
+        .find(|(transaction, _)| transaction.request == terminal_transaction.request)
+        .map(|(_, position)| *position)
+        .expect("the original terminal transaction was written");
+    assert_ne!(terminal_position, 0.25);
+    assert!(matches!(call(&mut owner, Request::Release {
+        number: 1, target: ReleaseTarget::CancelLocomotion(grant),
+    }), Outcome::Closed { handed_back: true, device_generation: Some(actual), .. } if actual == generation));
+    assert_eq!(query(&mut owner, Kind::Submit, 2), finished);
+    drop(owner);
+    owner_thread.join().unwrap().unwrap();
+    core.drain().unwrap();
+    core.join_workers().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn manual_locomotion_fences_uncertain_enable_before_returning_its_original() {
+    let root = std::env::temp_dir().join(format!("rc-manual-enable-{}", std::process::id()));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&root)
+        .unwrap();
+    let state = DeviceState::default();
+    state.uncertain_enable.store(true, Ordering::Release);
+    let (core, _) = open(&root.join("control.sqlite"), state.clone(), None);
+    let (mut owner, owner_thread) = session(&core);
+    let (grant, device_generation) = acquire_manual(&mut owner);
+    let request = manual_enable(grant, 1);
+    let original = call(&mut owner, request.clone());
+    assert!(matches!(
+        &original, Outcome::Submitted { transaction, axes }
+        if transaction.generation == device_generation && axes.len() == 2
+            && axes.iter().all(|axis| axis.adoption == onboard_robot_control_sdk::Adoption::Unknown)
+    ));
+    {
+        let device = state.operations.lock().unwrap();
+        assert_eq!((device.enables, device.revokes), (1, 1));
+        assert!(!device.torque && device.writes.is_empty());
+    }
+    let closed = query(&mut owner, Kind::Acquire, 1);
+    assert!(matches!(
+        closed, Outcome::Closed { handed_back: true, device_generation: Some(generation), .. }
+        if generation == device_generation
+    ));
+    assert_eq!(call(&mut owner, request), original);
+    assert_eq!(query(&mut owner, Kind::Submit, 1), original);
+    assert!(matches!(
+        call(&mut owner, manual_enable(grant, 2)),
+        Outcome::Denied(_)
+    ));
+    drop(owner);
+    owner_thread.join().unwrap().unwrap();
+    assert_eq!(state.operations.lock().unwrap().enables, 1);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn manual_renewal_extends_one_writer_and_expires_with_the_socket_open() {
+    let root = std::env::temp_dir().join(format!("rc-manual-renew-{}", std::process::id()));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&root)
+        .unwrap();
+    let state = DeviceState::default();
+    let (core, _) = open(&root.join("control.sqlite"), state.clone(), None);
+    let original_end = Deadline::after(Duration::from_millis(800)).unwrap();
+    let (mut owner, owner_thread) =
+        session_with_claim(&core, &execution_claim(original_end.clone()));
+    let (mut reader, reader_thread) = session(&core);
+    let opening_end = Deadline::after(Duration::from_millis(150)).unwrap();
+    let (grant, generation) = acquire_manual_mode(&mut owner, MODES[0], opening_end.clone());
+    assert!(matches!(
+        call(&mut owner, manual_enable(grant, 1)),
+        Outcome::Submitted { .. }
+    ));
+    thread::sleep(
+        Duration::from_nanos(
+            opening_end
+                .ns
+                .saturating_sub(onboard_robot_control_sdk::monotonic_ns()),
+        ) + Duration::from_millis(10),
+    );
+    assert_eq!(
+        call(
+            &mut owner,
+            manual_motion(grant, 2, manual_walk(MODES[0], 0.0))
+        ),
+        Outcome::Pending
+    );
+    let active = wait(|| {
+        let outcome = call(&mut owner, Request::QueryLocomotion { number: 1 });
+        matches!(&outcome, Outcome::ManualLocomotionStatus(status) if status.last_adoption.is_some())
+            .then_some(outcome)
+    });
+    assert!(matches!(active, Outcome::ManualLocomotionStatus(status)
+        if status.authorized_until == original_end && status.device_generation == generation));
+
+    let renewed_end = Deadline::after(Duration::from_millis(1600)).unwrap();
+    let claim = execution_claim(renewed_end.clone());
+    let renew = Request::RenewManualLocomotion {
+        grant,
+        claim: claim.clone(),
+    };
+    assert!(matches!(
+        call(&mut reader, renew.clone()),
+        Outcome::Denied(_)
+    ));
+    let mut changed_claim = claim;
+    changed_claim.modes.remove(MODES[1]);
+    assert!(matches!(
+        call(
+            &mut owner,
+            Request::RenewManualLocomotion {
+                grant,
+                claim: changed_claim
+            }
+        ),
+        Outcome::Denied(_)
+    ));
+    let renewed = Outcome::ManualLocomotionRenewed {
+        grant,
+        authorized_until: renewed_end.clone(),
+    };
+    assert_eq!(call(&mut owner, renew.clone()), renewed);
+    assert_eq!(call(&mut owner, renew), renewed);
+    thread::sleep(
+        Duration::from_nanos(
+            original_end
+                .ns
+                .saturating_sub(onboard_robot_control_sdk::monotonic_ns()),
+        ) + Duration::from_millis(60),
+    );
+    assert!(
+        matches!(call(&mut owner, Request::QueryLocomotion { number: 1 }),
+        Outcome::ManualLocomotionStatus(status)
+            if status.authorized_until == renewed_end && status.device_generation == generation)
+    );
+    assert_eq!(
+        call(
+            &mut owner,
+            manual_motion(grant, 3, manual_walk(MODES[0], 0.2))
+        ),
+        Outcome::Pending
+    );
+
+    let closed = wait(|| match query(&mut owner, Kind::Acquire, 1) {
+        outcome @ Outcome::Closed { .. } => Some(outcome),
+        _ => None,
+    });
+    assert!(
+        matches!(closed, Outcome::Closed { handed_back: true, device_generation: Some(actual), .. }
+        if actual == generation)
+    );
+    {
+        let device = state.operations.lock().unwrap();
+        assert!(device.last_write_ns > original_end.ns && device.last_write_ns < renewed_end.ns);
+        assert_eq!(
+            (device.generation, device.enables, device.revokes),
+            (generation, 1, 1)
+        );
+    }
+    let late = execution_claim(Deadline::after(Duration::from_secs(1)).unwrap());
+    assert!(matches!(
+        call(
+            &mut owner,
+            Request::RenewManualLocomotion { grant, claim: late }
+        ),
+        Outcome::Denied(_)
+    ));
+    assert_eq!(query(&mut reader, Kind::Acquire, 1), closed);
+    drop(owner);
+    drop(reader);
+    owner_thread.join().unwrap().unwrap();
+    reader_thread.join().unwrap().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn manual_renewal_before_device_acceptance_preserves_the_original_slot() {
+    use onboard_robot_control_sdk::monotonic_ns;
+
+    let root = std::env::temp_dir().join(format!("rc-manual-admission-{}", std::process::id()));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&root)
+        .unwrap();
+    for renewal_wins in [true, false] {
+        let state = DeviceState {
+            sequential_policy: true,
+            admission_interleave: true,
+            ..DeviceState::default()
+        };
+        let (core, _) = open(
+            &root.join(format!("{renewal_wins}.sqlite")),
+            state.clone(),
+            None,
+        );
+        let old = Deadline::after(Duration::from_millis(350)).unwrap();
+        let (mut owner, owner_thread) = session_with_claim(&core, &execution_claim(old.clone()));
+        let (grant, generation) = acquire_manual(&mut owner);
+        assert!(matches!(
+            call(
+                &mut owner,
+                Request::Submit {
+                    number: 1,
+                    grant,
+                    command: Command::HoldAndEnable,
+                    until: old.clone(),
+                },
+            ),
+            Outcome::Submitted { .. }
+        ));
+        state.pause_at(PauseAt::Admission);
+        let renewed = Deadline::after(Duration::from_secs(3)).unwrap();
+        let refresh = Request::RenewManualLocomotion {
+            grant,
+            claim: execution_claim(renewed.clone()),
+        };
+        // Select the first real 20 ms slot so the old lease ends inside it.
+        let lead_ns = if renewal_wins { 12_000_000 } else { 7_000_000 };
+        let issue_at = old.ns - lead_ns;
+        thread::sleep(Duration::from_nanos(
+            issue_at.saturating_sub(monotonic_ns()),
+        ));
+        assert!(monotonic_ns() < old.ns);
+        assert_eq!(
+            call(
+                &mut owner,
+                manual_motion(grant, 2, manual_walk(MODES[0], 0.2))
+            ),
+            Outcome::Pending
+        );
+        state.wait_for_pause();
+        let old_device_end = old.ns - ADOPTION_MARGIN.as_nanos() as u64;
+        if renewal_wins {
+            assert_eq!(
+                call(&mut owner, refresh.clone()),
+                Outcome::ManualLocomotionRenewed {
+                    grant,
+                    authorized_until: renewed
+                }
+            );
+            // Hold the original provider attempt past the deadline that
+            // would have resulted from clipping to the superseded lease.
+            thread::sleep(Duration::from_nanos(
+                (old_device_end + 1).saturating_sub(monotonic_ns()),
+            ));
+        } else {
+            // Expiry can fence while the provider is paused before acceptance.
+            state.wait_for_revoke();
+        }
+        state.resume();
+        if renewal_wins {
+            let receipt = wait(|| {
+                let receipt = query(&mut owner, Kind::Submit, 2);
+                (receipt != Outcome::Pending).then_some(receipt)
+            });
+            let Outcome::ManualMotionAdopted(first) = receipt else {
+                panic!("{receipt:?}");
+            };
+            let device = state.operations.lock().unwrap();
+            assert_eq!(first.transaction.generation, generation);
+            assert!(first.adopted_at.ns > old_device_end);
+            assert_eq!(device.admission_attempts[0], device.writes[0].0);
+            assert_eq!(first.transaction.request, device.writes[0].0.request);
+        } else {
+            assert!(matches!(call(&mut owner, refresh), Outcome::Denied(_)));
+        }
+        let release = Request::Release {
+            number: 90,
+            target: ReleaseTarget::Grant(grant),
+        };
+        let closed = if renewal_wins {
+            call(&mut owner, release.clone())
+        } else {
+            wait(|| {
+                let receipt = query(&mut owner, Kind::Acquire, 1);
+                matches!(&receipt, Outcome::Closed { .. }).then_some(receipt)
+            })
+        };
+        assert!(matches!(
+            &closed,
+            Outcome::Closed { grant: actual_grant, handed_back: true, device_generation: Some(actual), .. }
+            if *actual_grant == grant && *actual == generation
+        ));
+        assert_eq!(call(&mut owner, release), closed);
+        assert_eq!(query(&mut owner, Kind::Acquire, 1), closed);
+        {
+            let device = state.operations.lock().unwrap();
+            assert_eq!(device.generation, generation);
+            assert_eq!((device.enables, device.revokes), (1, 1));
+            let original = device.admission_attempts[0];
+            assert_eq!(
+                device
+                    .admission_attempts
+                    .iter()
+                    .filter(|tx| **tx == original)
+                    .count(),
+                1
+            );
+            assert_eq!(
+                device
+                    .admission_checks
+                    .iter()
+                    .filter(|tx| **tx == original)
+                    .count(),
+                1
+            );
+            assert_eq!(
+                device
+                    .writes
+                    .iter()
+                    .filter(|(tx, _)| *tx == original)
+                    .count(),
+                usize::from(renewal_wins)
+            );
+            if !renewal_wins {
+                assert!(device.writes.is_empty());
+            }
+        }
+        drop(owner);
+        owner_thread.join().unwrap().unwrap();
+        core.drain().unwrap();
+        core.join_workers().unwrap();
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn manual_transition_wait_keeps_first_adoption_when_terminal_persistence_fails() {
+    let root =
+        std::env::temp_dir().join(format!("rc-manual-terminal-write-{}", std::process::id()));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&root)
+        .unwrap();
+    let path = root.join("control.sqlite");
+    let state = DeviceState::default();
+    let (core, _) = open(&path, state.clone(), None);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER reject_transition_result BEFORE UPDATE OF outcome ON operations
+         WHEN instr(CAST(NEW.outcome AS TEXT), 'ManualTransitionFinished') > 0
+         BEGIN SELECT RAISE(ABORT, 'fixture transition terminal write failed'); END;",
+    )
+    .unwrap();
+    let (mut owner, owner_thread) = session(&core);
+    let (grant, generation) = acquire_manual_mode(
+        &mut owner,
+        MODES[1],
+        Deadline::after(Duration::from_millis(300)).unwrap(),
+    );
+    assert!(matches!(
+        call(&mut owner, manual_enable(grant, 1)),
+        Outcome::Submitted { .. }
+    ));
+    let request = manual_motion(
+        grant,
+        2,
+        Command::SelectTransition {
+            mode: MODES[1].into(),
+        },
+    );
+    assert_eq!(call(&mut owner, request.clone()), Outcome::Pending);
+    let wait_on_transition = |reader: &mut UnixStream| {
+        call(
+            reader,
+            Request::Wait {
+                operation: Operation {
+                    kind: Kind::Submit,
+                    number: 2,
+                },
+                condition: WaitCondition::TransitionFinished,
+                until: Deadline::after(Duration::from_secs(2)).unwrap(),
+            },
+        )
+    };
+    let (mut waiter, waiter_thread) = session(&core);
+    let terminal = wait_on_transition(&mut waiter);
+    assert!(matches!(
+        &terminal,
+        Outcome::ManualMotionUnconfirmed { grant: actual, first_adoption: Some(first) }
+        if *actual == grant && first.number == 2 && first.transaction.generation == generation
+    ));
+    assert_eq!(query(&mut owner, Kind::Submit, 2), terminal);
+    let writes = state.operations.lock().unwrap().writes.len();
+    assert_eq!(call(&mut owner, request.clone()), terminal);
+    assert_eq!(state.operations.lock().unwrap().writes.len(), writes);
+    assert!(matches!(
+        query(&mut owner, Kind::Acquire, 1),
+        Outcome::Closed { handed_back: true, device_generation: Some(actual), .. }
+        if actual == generation
+    ));
+    drop(waiter);
+    waiter_thread.join().unwrap().unwrap();
+    drop(owner);
+    owner_thread.join().unwrap().unwrap();
+    drop(db);
+    core.drain().unwrap();
+    core.join_workers().unwrap();
+    drop(core);
+
+    let (restarted, _) = open(&path, state.clone(), None);
+    let (mut reader, reader_thread) = session(&restarted);
+    assert_eq!(query(&mut reader, Kind::Submit, 2), terminal);
+    assert_eq!(call(&mut reader, request), terminal);
+    drop(reader);
+    reader_thread.join().unwrap().unwrap();
+    let (mut waiter, waiter_thread) = session(&restarted);
+    assert_eq!(wait_on_transition(&mut waiter), terminal);
+    assert_eq!(state.operations.lock().unwrap().writes.len(), writes);
+    drop(waiter);
+    waiter_thread.join().unwrap().unwrap();
+    drop(restarted);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn initial_cycle_failure_is_saved_on_the_original_submit_before_handback() {
+    let root = std::env::temp_dir().join(format!("rc-initial-cycle-{}", std::process::id()));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&root)
+        .unwrap();
+    let path = root.join("control.sqlite");
+    let state = DeviceState::default();
+    let (core, _) = open(&path, state.clone(), None);
+    let (mut owner, worker) = session(&core);
+    let (grant, generation) = acquire_manual(&mut owner);
+    assert!(matches!(
+        call(&mut owner, manual_enable(grant, 1)),
+        Outcome::Submitted { axes, .. }
+            if axes.iter().all(|axis| axis.adoption == onboard_robot_control_sdk::Adoption::Adopted)
+    ));
+    state.fail_initial_cycle.store(true, Ordering::Release);
+    state.pause_at(PauseAt::BeforeRevoke);
+    let (mut reader, reader_thread) = session(&core);
+    let submit = manual_motion(grant, 2, manual_walk(MODES[0], 0.1));
+    assert_eq!(call(&mut owner, submit.clone()), Outcome::Pending);
+    state.wait_for_pause();
+    let ended = call(
+        &mut reader,
+        Request::Wait {
+            operation: Operation {
+                kind: Kind::Submit,
+                number: 2,
+            },
+            condition: WaitCondition::Receipt,
+            until: Deadline::after(Duration::from_millis(80)).unwrap(),
+        },
+    );
+    let revokes = state.operations.lock().unwrap().revokes;
+    state.resume();
+    assert_eq!(revokes, 0);
+    assert!(
+        matches!(
+            &ended,
+            Outcome::ManualMotionEnded {
+                first_adoption: None,
+                reason: onboard_robot_control_sdk::WalkEnd::Protected,
+                ..
+            }
+        ),
+        "{ended:?}"
+    );
+    drop(reader);
+    reader_thread.join().unwrap().unwrap();
+    let acquired = wait(|| {
+        let outcome = query(&mut owner, Kind::Acquire, 1);
+        matches!(outcome, Outcome::Closed { .. }).then_some(outcome)
+    });
+    assert!(matches!(
+        &acquired,
+        Outcome::Closed { handed_back: true, device_generation: Some(actual), .. }
+            if *actual == generation
+    ));
+    assert_eq!(call(&mut owner, submit), ended);
+    drop(owner);
+    worker.join().unwrap().unwrap();
+    core.drain().unwrap();
+    core.join_workers().unwrap();
+    drop(core);
+
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let bytes: Vec<u8> = db
+        .query_row(
+            "SELECT outcome FROM operations WHERE kind='submit' AND number='2'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(serde_json::from_slice::<Outcome>(&bytes).unwrap(), ended);
+    let raw: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let failure = &raw["ManualMotionEnded"]["cycle_failure"];
+    assert_eq!(failure["grant"], grant);
+    assert_eq!(failure["slot"], 0);
+    assert_eq!(failure["transaction"]["generation"], generation);
+    assert_eq!(failure["stage"], "feedback read");
+    assert_eq!(failure["error_kind"], "Other");
+    assert!(failure["observed_at"]["ns"].as_u64().is_some());
+    drop(db);
+
+    let (core, _) = open(&path, state.clone(), None);
+    let (mut reader, worker) = session(&core);
+    assert_eq!(query(&mut reader, Kind::Submit, 2), ended);
+    assert_eq!(query(&mut reader, Kind::Acquire, 1), acquired);
+    drop(reader);
+    worker.join().unwrap().unwrap();
+    drop(core);
+    let device = state.operations.lock().unwrap();
+    assert_eq!((device.enables, device.revokes), (1, 1));
+    assert!(device.writes.is_empty());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn manual_release_resolves_a_waiting_original_before_it_reaches_the_device() {
+    let root = std::env::temp_dir().join(format!("rc-manual-pending-{}", std::process::id()));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&root)
+        .unwrap();
+    for pause in [PauseAt::Read, PauseAt::Adopted] {
+        let state = DeviceState::default();
+        let notice = Arc::new(FleetHandbackNotice::default());
+        let (core, _) = open(
+            &root.join(format!("{pause:?}.sqlite")),
+            state.clone(),
+            Some(Arc::clone(&notice)),
+        );
+        let (mut owner, owner_thread) = session(&core);
+        let (mut releaser, release_thread) = session(&core);
+        let (mut waiter, wait_thread) = session(&core);
+        let (grant, generation) = acquire_manual(&mut owner);
+        assert!(matches!(
+            call(&mut owner, manual_enable(grant, 1)),
+            Outcome::Submitted { .. }
+        ));
+        assert_eq!(
+            call(
+                &mut owner,
+                manual_motion(grant, 2, manual_walk(MODES[0], 0.0))
+            ),
+            Outcome::Pending
+        );
+        wait(|| match query(&mut owner, Kind::Submit, 2) {
+            outcome @ Outcome::ManualMotionAdopted(_) => Some(outcome),
+            _ => None,
+        });
+        state.pause_at(pause);
+        state.wait_for_pause();
+        let writes = state.operations.lock().unwrap().writes.len();
+        assert_eq!(
+            call(
+                &mut owner,
+                manual_motion(grant, 3, manual_walk(MODES[0], 0.2))
+            ),
+            Outcome::Pending
+        );
+        let waiting = thread::spawn(move || {
+            call(
+                &mut waiter,
+                Request::Wait {
+                    operation: Operation {
+                        kind: Kind::Submit,
+                        number: 3,
+                    },
+                    condition: WaitCondition::Receipt,
+                    until: Deadline::after(Duration::from_secs(2)).unwrap(),
+                },
+            )
+        });
+        let releasing = thread::spawn(move || {
+            call(
+                &mut releaser,
+                Request::Release {
+                    number: 1,
+                    target: ReleaseTarget::CancelLocomotion(grant),
+                },
+            )
+        });
+        state.wait_for_revoke();
+        state.resume();
+        assert!(
+            matches!(releasing.join().unwrap(), Outcome::Closed { handed_back: true, device_generation: Some(actual), .. }
+            if actual == generation)
+        );
+        let cancelled = Outcome::Denied("manual motion closed before dispatch".into());
+        assert_eq!(waiting.join().unwrap(), cancelled);
+        assert_eq!(query(&mut owner, Kind::Submit, 3), cancelled);
+        assert_eq!(notice.generation(), Some(generation));
+        assert!(matches!(
+            call(
+                &mut owner,
+                manual_motion(grant, 4, manual_walk(MODES[0], 0.2))
+            ),
+            Outcome::Denied(_)
+        ));
+        assert!(matches!(
+            query(&mut owner, Kind::Acquire, 1),
+            Outcome::Closed {
+                handed_back: true,
+                ..
+            }
+        ));
+        assert_eq!(state.operations.lock().unwrap().writes.len(), writes);
+        drop(owner);
+        owner_thread.join().unwrap().unwrap();
+        release_thread.join().unwrap().unwrap();
+        wait_thread.join().unwrap().unwrap();
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn management_reads_the_bound_body_port_and_drains_after_withdrawal() {
+    let root = std::env::temp_dir().join(format!("rc-body-status-{}", std::process::id()));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&root)
+        .unwrap();
+    let uid = root.metadata().unwrap().uid();
+    let state = DeviceState::default();
+    let (core, body) = open(&root.join("control.sqlite"), state.clone(), None);
+    let manage = |request| {
+        let (client, server) = UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        client
+            .set_write_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        thread::scope(|scope| {
+            let worker = scope.spawn(|| core.serve_management(server, uid, |_| unreachable!()));
+            let report = Client::from(client).manage(request).unwrap();
+            worker.join().unwrap().unwrap();
+            report
+        })
+    };
+    let available = || manage(Management::Status).body_feedback_available;
+    assert_eq!(available(), Some(false));
+    let stale = Instant::now() - Duration::from_secs(1);
+    let mut sample = BodyObservation {
+        first_observed: stale,
+        last_observed: stale,
+        angular_velocity_rad_per_s: [0.0; 3],
+        projected_gravity: [0.0, 0.0, -1.0],
+    };
+    body.publish(Some(sample)).unwrap();
+    assert_eq!(available(), Some(false));
+    sample.last_observed = Instant::now();
+    sample.first_observed = sample.last_observed;
+    body.publish(Some(sample)).unwrap();
+    assert_eq!(available(), Some(true));
+    thread::scope(|scope| {
+        let (stop, running) = std::sync::mpsc::channel::<()>();
+        let port = Arc::clone(&body);
+        scope.spawn(move || {
+            let end = Instant::now() + Duration::from_millis(250);
+            while Instant::now() < end
+                && matches!(
+                    running.try_recv(),
+                    Err(std::sync::mpsc::TryRecvError::Empty)
+                )
+            {
+                let now = Instant::now();
+                if now > sample.last_observed {
+                    sample.first_observed = now;
+                    sample.last_observed = now;
+                    port.publish(Some(sample)).unwrap();
+                }
+            }
+        });
+        for _ in 0..32 {
+            assert!(available().is_some());
+        }
+        drop(stop);
+    });
+    body.publish(None).unwrap();
+    assert_eq!(available(), Some(false));
+    let drained = manage(Management::Drain);
+    assert_eq!(drained.state, ManagedState::Drained);
+    assert_eq!(drained.body_feedback_available, None);
+    assert!(state.operations.lock().unwrap().writes.is_empty());
+    drop(core);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn observation_reports_the_bound_body_sample_and_clears_it_on_loss() {
+    let root = std::env::temp_dir().join(format!("rc-body-observation-{}", std::process::id()));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&root)
+        .unwrap();
+    let state = DeviceState::default();
+    let (core, body) = open(&root.join("control.sqlite"), state.clone(), None);
+    let binding = core.observation_binding();
+    let permit = ObservationPermit {
+        uid: root.metadata().unwrap().uid(),
+        binding: binding.to_owned(),
+        feedback: false,
+        body_feedback: true,
+        receipts: false,
+        active: Mutex::new(true),
+        capacity: 8.try_into().unwrap(),
+        check_period: Duration::from_millis(2),
+    };
+    let (client, server) = UnixStream::pair().unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    thread::scope(|scope| {
+        let worker = scope.spawn(|| core.serve_observations(server, &permit));
+        let mut client = Client::from(client);
+        let Observation::Started { next_sequence, .. } = client.next_observation().unwrap() else {
+            panic!("Expected the observation stream header");
+        };
+        let mut sequence = next_sequence;
+        let mut next_sample = || {
+            let Observation::BodyFeedback {
+                sequence: observed,
+                binding: target,
+                sample,
+            } = client.next_observation().unwrap()
+            else {
+                panic!("Expected a body feedback frame");
+            };
+            assert_eq!(target, binding);
+            assert_eq!(observed, sequence);
+            sequence += 1;
+            sample
+        };
+        assert!(next_sample().is_none());
+        for withdraw in [false, true] {
+            let last = Instant::now();
+            body.publish(Some(BodyObservation {
+                first_observed: last - Duration::from_millis(3),
+                last_observed: last,
+                angular_velocity_rad_per_s: [0.2, -0.3, 0.4],
+                projected_gravity: [0.0, 0.6, -0.8],
+            }))
+            .unwrap();
+            let sample = next_sample().expect("Fresh body feedback");
+            assert_eq!(
+                sample.last_observed_at.ns - sample.first_observed_at.ns,
+                3_000_000
+            );
+            assert_eq!(
+                sample.valid_until.ns - sample.first_observed_at.ns,
+                80_000_000
+            );
+            assert_eq!(sample.valid_until.boot, sample.first_observed_at.boot);
+            assert_eq!(sample.angular_velocity_rad_per_s, [0.2, -0.3, 0.4]);
+            assert_eq!(sample.projected_gravity, [0.0, 0.6, -0.8]);
+            if withdraw {
+                body.publish(None).unwrap();
+            }
+            assert!(next_sample().is_none());
+        }
+        drop(client);
+        worker.join().unwrap().unwrap();
+    });
+    assert!(state.operations.lock().unwrap().writes.is_empty());
+    drop(core);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn failed_stop_feedback_is_saved_on_each_original_release() {
+    let root = std::env::temp_dir().join(format!("rc-stop-feedback-{}", std::process::id()));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&root)
+        .unwrap();
+    let path = root.join("control.sqlite");
+    let state = DeviceState::default();
+    let notice = Arc::new(FleetHandbackNotice::default());
+    let (core, _) = open(&path, state.clone(), Some(Arc::clone(&notice)));
+    let (mut owner, worker) = session(&core);
+    let (grant, generation) = acquire_manual(&mut owner);
+    assert!(matches!(
+        call(&mut owner, manual_enable(grant, 1)),
+        Outcome::Submitted { .. }
+    ));
+
+    let cases: [(StopFeedbackOverride, &str); 4] = [
+        (
+            |batch| {
+                batch.samples[0].1.as_mut().unwrap().velocity_rad_per_s = Some(1.0);
+                batch.samples[1].1.as_mut().unwrap().position_rad = Some(-1.25);
+            },
+            "Fleet stop feedback for joint-2: position -1.25 rad is outside binding [-1, 1] rad",
+        ),
+        (
+            |batch| {
+                let sample = batch.samples[0].1.as_mut().unwrap();
+                sample.alarm = true;
+                sample.position_rad = Some(1.25);
+            },
+            "Fleet stop feedback for joint-1: joint alarm is active",
+        ),
+        (
+            |batch| {
+                let old = batch.started_at - Duration::from_secs(1);
+                batch.started_at = old;
+                batch.finished_at = old;
+                for (_, feedback) in &mut batch.samples {
+                    let sample = feedback.as_mut().unwrap();
+                    sample.first_observed_at = old;
+                    sample.last_observed_at = old;
+                    sample.torque_enabled = true;
+                }
+            },
+            "Fleet stop feedback for joint-1: observation exceeds the configured feedback age",
+        ),
+        (
+            |batch| {
+                batch.samples[1].1.as_mut().unwrap().torque_enabled = true;
+            },
+            "Fleet stop feedback for joint-2: torque is still enabled",
+        ),
+    ];
+    let mut originals = Vec::new();
+    for (number, (override_feedback, evidence)) in (2..).zip(cases) {
+        *state.stop_feedback.lock().unwrap() = Some(override_feedback);
+        let request = Request::Release {
+            number,
+            target: if number == 2 {
+                ReleaseTarget::Grant(grant)
+            } else {
+                ReleaseTarget::CancelLocomotion(grant)
+            },
+        };
+        let outcome = call(&mut owner, request.clone());
+        assert_eq!(
+            outcome,
+            Outcome::Closed {
+                grant,
+                device_generation: Some(generation),
+                handed_back: false,
+                evidence: evidence.into(),
+            }
+        );
+        assert_eq!(query(&mut owner, Kind::Release, number), outcome);
+        assert_eq!(call(&mut owner, request), outcome);
+        assert_eq!(notice.generation(), None);
+        originals.push((number, outcome));
+    }
+    *state.stop_feedback.lock().unwrap() = None;
+    let recovered = call(
+        &mut owner,
+        Request::Release {
+            number: 6,
+            target: ReleaseTarget::CancelLocomotion(grant),
+        },
+    );
+    assert!(matches!(&recovered, Outcome::Closed {
+        grant: actual_grant, device_generation: Some(actual_generation), handed_back: true, ..
+    } if *actual_grant == grant && *actual_generation == generation));
+    assert_eq!(notice.generation(), Some(generation));
+    assert_eq!(query(&mut owner, Kind::Acquire, 1), recovered);
+    originals.push((6, recovered.clone()));
+    drop(owner);
+    worker.join().unwrap().unwrap();
+    core.drain().unwrap();
+    core.join_workers().unwrap();
+    drop(core);
+
+    let (core, _) = open(&path, state.clone(), None);
+    let (mut reader, worker) = session(&core);
+    for (number, outcome) in originals {
+        assert_eq!(query(&mut reader, Kind::Release, number), outcome);
+    }
+    assert_eq!(query(&mut reader, Kind::Acquire, 1), recovered);
+    drop(reader);
+    worker.join().unwrap().unwrap();
+    drop(core);
+    let device = state.operations.lock().unwrap();
+    assert_eq!(
+        (device.generation, device.enables, device.revokes),
+        (1, 1, 1)
+    );
+    assert!(device.writes.is_empty());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn fleet_notice_requires_durable_confirmation_of_the_original_generation() {
+    let root = std::env::temp_dir().join(format!("rc-handback-notice-{}", std::process::id()));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&root)
+        .unwrap();
+    let path = root.join("control.sqlite");
+    let state = DeviceState::default();
+    let notice = Arc::new(FleetHandbackNotice::default());
+    let (core, _) = open(&path, state.clone(), Some(Arc::clone(&notice)));
+    let (mut client, owner) = session(&core);
+    let acquire = |number| {
+        acquire_manual_request(
+            number,
+            vec![MODES[0].into()],
+            Deadline::after(Duration::from_millis(300)).unwrap(),
+        )
+    };
+    let (grant, generation) = acquire_manual(&mut client);
+    let release = |number, grant| Request::Release {
+        number,
+        target: ReleaseTarget::Grant(grant),
+    };
+    let cancel = |number, grant| Request::Release {
+        number,
+        target: ReleaseTarget::CancelLocomotion(grant),
+    };
+    assert!(matches!(
+        call(&mut client, manual_enable(grant, 1)),
+        Outcome::Submitted { .. }
+    ));
+    assert_eq!(notice.generation(), None);
+
+    state.moving_after_stop.store(true, Ordering::Release);
+    let refused = call(&mut client, release(90, grant));
+    assert!(matches!(&refused, Outcome::Closed {
+        handed_back: false, device_generation: Some(value), ..
+    } if *value == generation));
+    assert_eq!(notice.generation(), None);
+    state.moving_after_stop.store(false, Ordering::Release);
+
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER reject_handback BEFORE UPDATE OF occupies ON operations
+         WHEN OLD.occupies = 1 AND NEW.occupies = 0
+         BEGIN SELECT RAISE(ABORT, 'fixture handback write failed'); END;",
+    )
+    .unwrap();
+    let (mut separate, failure) = session(&core);
+    RequestFrame::encode(&cancel(91, grant))
+        .unwrap()
+        .write_to(&mut separate)
+        .unwrap();
+    assert_eq!(
+        read_outcome(&mut separate).unwrap_err().kind(),
+        io::ErrorKind::UnexpectedEof
+    );
+    assert!(
+        failure
+            .join()
+            .unwrap()
+            .unwrap_err()
+            .to_string()
+            .contains("fixture handback write failed")
+    );
+    assert_eq!(notice.generation(), None);
+    assert_eq!(query(&mut client, Kind::Release, 90), refused);
+    assert_eq!(query(&mut client, Kind::Release, 91), Outcome::NotFound);
+    db.execute_batch("DROP TRIGGER reject_handback;").unwrap();
+
+    let settled = call(&mut client, release(92, grant));
+    assert!(matches!(&settled, Outcome::Closed {
+        handed_back: true, device_generation: Some(value), ..
+    } if *value == generation));
+    assert_eq!(notice.generation(), None);
+    assert_eq!(query(&mut client, Kind::Release, 90), refused);
+    assert_eq!(call(&mut client, cancel(93, grant)), settled);
+    assert_eq!(notice.generation(), Some(generation));
+    assert_eq!(state.operations.lock().unwrap().revokes, 1);
+    assert_eq!(query(&mut client, Kind::Release, 93), settled);
+
+    let Outcome::ManualLocomotionGranted {
+        grant: next_grant,
+        device_generation: next_generation,
+        ..
+    } = call(&mut client, acquire(2))
+    else {
+        panic!("next action was not granted");
+    };
+    assert_ne!(next_generation, generation);
+    assert!(matches!(
+        call(&mut client, manual_enable(next_grant, 2)),
+        Outcome::Submitted { .. }
+    ));
+    assert_eq!(
+        call(
+            &mut client,
+            manual_motion(next_grant, 3, manual_walk(MODES[0], 0.0))
+        ),
+        Outcome::Pending
+    );
+    wait(|| {
+        let outcome = query(&mut client, Kind::Submit, 3);
+        matches!(&outcome, Outcome::ManualMotionAdopted(_)).then_some(outcome)
+    });
+    state.faulted.store(true, Ordering::Release);
+    let next = wait(|| {
+        let outcome = query(&mut client, Kind::Acquire, 2);
+        matches!(
+            &outcome,
+            Outcome::Closed {
+                handed_back: true,
+                ..
+            }
+        )
+        .then_some(outcome)
+    });
+    assert_eq!(notice.generation(), Some(generation));
+    assert_eq!(call(&mut client, cancel(94, next_grant)), next);
+    assert_eq!(notice.generation(), Some(next_generation));
+    assert_eq!(call(&mut client, cancel(95, grant)), settled);
+    assert_eq!(call(&mut client, cancel(93, grant)), settled);
+    assert_eq!(notice.generation(), Some(next_generation));
+    assert_eq!(state.operations.lock().unwrap().revokes, 2);
+
+    drop(db);
+    drop(client);
+    owner.join().unwrap().unwrap();
+    core.drain().unwrap();
+    core.join_workers().unwrap();
+    drop(core);
+    std::fs::remove_dir_all(root).unwrap();
+}

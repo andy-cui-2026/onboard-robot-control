@@ -1,0 +1,491 @@
+// SPDX-FileCopyrightText: 2026 mimicverse.ai
+// SPDX-License-Identifier: GPL-3.0-only
+
+use onboard_robot_control_sdk::monotonic_ns;
+use pyo3::{prelude::*, types::PyModule};
+use rustix::thread::CpuSet;
+use rustix::time::{ClockId, clock_gettime};
+use std::{
+    io,
+    path::Path,
+    time::{Duration, Instant},
+};
+
+use crate::snapshots::{Frame, RobotReader, SnapshotSource};
+
+type FeedbackValues = (
+    u64,
+    u64,
+    u64,
+    Vec<f64>,
+    Vec<f64>,
+    Vec<bool>,
+    [f64; 3],
+    [f64; 3],
+    [f64; 3],
+    [f64; 3],
+    [f64; 3],
+    [f64; 4],
+);
+
+pub struct Sample {
+    pub ns: u64,
+    pub sampled_at_boottime_ms: u64,
+    pub observed: Instant,
+    pub positions: Vec<f64>,
+    pub velocities: Vec<f64>,
+    pub enabled: Vec<bool>,
+    pub angular_velocity: [f64; 3],
+    pub gravity: [f64; 3],
+    root_orientation_wxyz: [f64; 4],
+    pub pose: Pose,
+}
+
+#[derive(Clone, Copy)]
+pub struct Pose {
+    pub step: u64,
+    pub position_world: [f64; 3],
+    pub velocity_world: [f64; 3],
+    pub forward_world: [f64; 3],
+    pub projected_gravity: [f64; 3],
+}
+
+pub struct GroundPlane {
+    pub origin_world: [f64; 3],
+    pub normal_world: [f64; 3],
+}
+
+pub struct Plant {
+    inner: Py<PyAny>,
+    snapshots: Option<SnapshotSource>,
+    pub joints: Vec<String>,
+    pub joint_limits: Vec<[f64; 2]>,
+    pub substeps: usize,
+    pub timestep: Duration,
+}
+
+#[derive(Clone, Copy, Debug)]
+#[repr(usize)]
+enum CyclePhase {
+    Device,
+    PythonAttach,
+    TargetLatch,
+    Physics,
+    Feedback,
+    Snapshot,
+    Return,
+}
+
+#[derive(Clone, Copy)]
+struct PhaseTime {
+    wall: Instant,
+    cpu: Duration,
+}
+
+impl PhaseTime {
+    fn now() -> Self {
+        Self::at(Instant::now())
+    }
+
+    fn at(wall: Instant) -> Self {
+        let cpu = clock_gettime(ClockId::ThreadCPUTime);
+        Self {
+            wall,
+            cpu: Duration::new(cpu.tv_sec as u64, cpu.tv_nsec as u32),
+        }
+    }
+
+    fn since(self, start: Self) -> (u128, u128) {
+        (
+            self.wall.duration_since(start.wall).as_micros(),
+            self.cpu.saturating_sub(start.cpu).as_micros(),
+        )
+    }
+}
+
+pub(crate) struct CycleTiming {
+    deadline: Instant,
+    initial_budget_us: u128,
+    phase: CyclePhase,
+    substep: usize,
+    started: PhaseTime,
+    missed_at: Option<PhaseTime>,
+    phases_us: [(u128, u128); CyclePhase::Return as usize + 1],
+}
+
+impl CycleTiming {
+    pub(crate) fn new(deadline: Instant) -> Self {
+        let started = PhaseTime::now();
+        Self {
+            deadline,
+            initial_budget_us: deadline.saturating_duration_since(started.wall).as_micros(),
+            phase: CyclePhase::Device,
+            substep: 0,
+            started,
+            missed_at: None,
+            phases_us: [(0, 0); CyclePhase::Return as usize + 1],
+        }
+    }
+
+    pub(crate) fn deadline(&self) -> Instant {
+        self.deadline
+    }
+
+    pub(crate) fn deadline_missed(&mut self, now: Instant) {
+        self.missed_at = Some(PhaseTime::at(now));
+    }
+
+    fn record(&mut self, elapsed: (u128, u128)) {
+        let total = &mut self.phases_us[self.phase as usize];
+        total.0 += elapsed.0;
+        total.1 += elapsed.1;
+    }
+
+    fn enter(&mut self, phase: CyclePhase) {
+        self.enter_at(phase, PhaseTime::now());
+    }
+
+    fn enter_at(&mut self, phase: CyclePhase, started: PhaseTime) {
+        self.record(started.since(self.started));
+        self.started = started;
+        self.phase = phase;
+    }
+
+    fn authorize_phase(
+        &mut self,
+        phase: CyclePhase,
+        authorize: &impl Fn(&mut Self) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let started = PhaseTime::now();
+        authorize(self)?;
+        self.enter_at(phase, started);
+        Ok(())
+    }
+
+    #[cold]
+    pub(crate) fn timeout_detail(timing: Option<&Self>, error: io::Error) -> io::Error {
+        let Some(timing) = timing.filter(|_| error.kind() == io::ErrorKind::TimedOut) else {
+            return error;
+        };
+        let (now, observation) = match timing.missed_at {
+            Some(now) => (now, "at the physics cutoff check"),
+            None => (PhaseTime::now(), "at error return"),
+        };
+        let last = now.since(timing.started);
+        let mut phases = timing.phases_us;
+        let current = &mut phases[timing.phase as usize];
+        current.0 += last.0;
+        current.1 += last.1;
+        let late_us = now
+            .wall
+            .saturating_duration_since(timing.deadline)
+            .as_micros();
+        let [
+            device,
+            attach,
+            target,
+            physics,
+            feedback,
+            snapshot,
+            returning,
+        ] = phases;
+        io::Error::new(
+            error.kind(),
+            format!(
+                "{error}. Phase {:?}, substep {}, entry budget {} us, cutoff passed by {late_us} us {observation}. \
+                 Wall/thread CPU us: device {device:?}, Python attach {attach:?}, \
+                 target {target:?}, physics {physics:?}, feedback {feedback:?}, \
+                 snapshot {snapshot:?}, return {returning:?}, last interval {last:?}",
+                timing.phase, timing.substep, timing.initial_budget_us,
+            ),
+        )
+    }
+}
+
+pub fn frozen_timestep(scene: &Path, digest: &str, period: Duration) -> io::Result<Duration> {
+    let period_ns = u64::try_from(period.as_nanos()).map_err(io::Error::other)?;
+    let scene = scene.to_str().ok_or(io::ErrorKind::InvalidInput)?;
+    Python::attach(|py| {
+        PyModule::import(py, "simulation.mujoco.plant")?
+            .getattr("frozen_timestep_ns")?
+            .call1((scene, digest, period_ns))?
+            .extract()
+            .map(Duration::from_nanos)
+    })
+    .map_err(io::Error::other)
+}
+
+impl Plant {
+    pub fn open(
+        scene: &Path,
+        digest: &str,
+        scenario: &serde_json::Value,
+        initial: (&Path, &str),
+        period: Duration,
+        robot_pose: Option<(&Path, u32, &str)>,
+        observer_cpus: Option<CpuSet>,
+        head: Option<&str>,
+    ) -> io::Result<Self> {
+        let period_ns = u64::try_from(period.as_nanos()).map_err(io::Error::other)?;
+        let scene = scene.to_str().ok_or(io::ErrorKind::InvalidInput)?;
+        let scenario = scenario.to_string();
+        let (path, pose_digest) = initial;
+        let path = path.to_str().ok_or(io::ErrorKind::InvalidInput)?;
+        let mut plant = Python::attach(|py| {
+            let inner = PyModule::import(py, "simulation.mujoco.plant")?
+                .getattr("Plant")?
+                .call1((scene, digest, period_ns, scenario, path, pose_digest, head))?;
+            Ok::<_, PyErr>(Self {
+                joints: inner.getattr("joints")?.extract()?,
+                joint_limits: inner.getattr("joint_limits_rad")?.extract()?,
+                substeps: inner.getattr("substeps")?.extract()?,
+                timestep: Duration::from_nanos(inner.getattr("timestep_ns")?.extract()?),
+                inner: inner.unbind(),
+                snapshots: None,
+            })
+        })
+        .map_err(io::Error::other)?;
+        if let Some((socket, uid, binding)) = robot_pose {
+            let sample = plant.decode_feedback(plant.sample_values()?)?;
+            let reader = RobotReader {
+                uid,
+                binding: binding.into(),
+                joints: plant.joints.clone(),
+            };
+            plant.snapshots = Some(SnapshotSource::start(
+                socket,
+                pose_frame(&sample),
+                observer_cpus,
+                reader,
+            )?);
+        }
+        Ok(plant)
+    }
+
+    pub fn publishes_pose(&self) -> bool {
+        self.snapshots.is_some()
+    }
+
+    pub fn sample(&self) -> io::Result<Sample> {
+        self.decode_sample(self.sample_values()?)
+    }
+
+    pub fn ground_plane(&self, name: &str) -> io::Result<GroundPlane> {
+        let (origin_world, normal_world): ([f64; 3], [f64; 3]) = Python::attach(|py| {
+            self.inner
+                .bind(py)
+                .call_method1("ground_plane", (name,))?
+                .extract()
+        })
+        .map_err(io::Error::other)?;
+        if !origin_world
+            .iter()
+            .chain(&normal_world)
+            .all(|value| value.is_finite())
+            || (normal_world.iter().map(|value| value * value).sum::<f64>() - 1.0).abs() > 1e-10
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Invalid MuJoCo transition ground plane",
+            ));
+        }
+        Ok(GroundPlane {
+            origin_world,
+            normal_world,
+        })
+    }
+
+    fn sample_values(&self) -> io::Result<FeedbackValues> {
+        Python::attach(|py| self.inner.bind(py).call_method0("sample")?.extract())
+            .map_err(io::Error::other)
+    }
+
+    pub(crate) fn advance(
+        &self,
+        indices: &[usize],
+        positions: &[f64],
+        authorize: impl Fn(&mut CycleTiming) -> io::Result<()>,
+        timing: &mut CycleTiming,
+    ) -> io::Result<(Instant, Sample)> {
+        timing.enter(CyclePhase::PythonAttach);
+        let (latched_at, values) = Python::attach(|py| {
+            let plant = self.inner.bind(py);
+            timing.authorize_phase(CyclePhase::TargetLatch, &authorize)?;
+            plant
+                .call_method1("set_target", (indices, positions))
+                .map_err(io::Error::other)?;
+            let latched_at = Instant::now();
+            // The first authorized physical tick may detach the base. A
+            // revoked or late latch by itself must leave the stand in place.
+            timing.authorize_phase(CyclePhase::Physics, &authorize)?;
+            timing.substep = 1;
+            plant
+                .call_method1("tick", (indices,))
+                .map_err(io::Error::other)?;
+            for substep in 1..self.substeps {
+                timing.authorize_phase(CyclePhase::Physics, &authorize)?;
+                timing.substep = substep + 1;
+                plant.call_method0("tick").map_err(io::Error::other)?;
+            }
+            timing.authorize_phase(CyclePhase::Feedback, &authorize)?;
+            let values = plant
+                .call_method0("sample")
+                .and_then(|sample| sample.extract())
+                .map_err(io::Error::other)?;
+            Ok::<_, io::Error>((latched_at, values))
+        })?;
+        timing.enter(CyclePhase::Snapshot);
+        let sample = self.decode_sample(values)?;
+        timing.enter(CyclePhase::Return);
+        Ok((latched_at, sample))
+    }
+
+    fn decode_sample(&self, values: FeedbackValues) -> io::Result<Sample> {
+        let sample = self.decode_feedback(values)?;
+        if let Some(snapshots) = &self.snapshots {
+            snapshots.publish(pose_frame(&sample));
+        }
+        Ok(sample)
+    }
+
+    fn decode_feedback(&self, values: FeedbackValues) -> io::Result<Sample> {
+        let (
+            ns,
+            sampled_at_boottime_ms,
+            step,
+            positions,
+            velocities,
+            enabled,
+            angular_velocity,
+            gravity,
+            position_world,
+            velocity_world,
+            forward_world,
+            root_orientation_wxyz,
+        ) = values;
+        let now = Instant::now();
+        let observed = now
+            .checked_sub(Duration::from_nanos(
+                monotonic_ns()
+                    .checked_sub(ns)
+                    .ok_or(io::ErrorKind::InvalidData)?,
+            ))
+            .ok_or(io::ErrorKind::InvalidData)?;
+        if [positions.len(), velocities.len(), enabled.len()]
+            .iter()
+            .any(|len| *len != self.joints.len())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "MuJoCo sample changed its joint layout",
+            ));
+        }
+        Ok(Sample {
+            ns,
+            sampled_at_boottime_ms,
+            observed,
+            positions,
+            velocities,
+            enabled,
+            angular_velocity,
+            gravity,
+            root_orientation_wxyz,
+            pose: Pose {
+                step,
+                position_world,
+                velocity_world,
+                forward_world,
+                projected_gravity: gravity,
+            },
+        })
+    }
+
+    pub fn hold(
+        &self,
+        indices: &[usize],
+        positions: &[f64],
+        authorize: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        Python::attach(|py| {
+            authorize()?;
+            self.inner
+                .bind(py)
+                .call_method1("hold", (indices, positions))
+                .map(drop)
+                .map_err(io::Error::other)
+        })
+    }
+
+    pub fn set_target(
+        &self,
+        indices: &[usize],
+        positions: &[f64],
+        authorize: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<Instant> {
+        Python::attach(|py| {
+            authorize()?;
+            let latched_at = Instant::now();
+            self.inner
+                .bind(py)
+                .call_method1("set_target", (indices, positions))
+                .map_err(io::Error::other)?;
+            Ok(latched_at)
+        })
+    }
+
+    pub fn advance_passive(&self) -> io::Result<Sample> {
+        let values = Python::attach(|py| {
+            let plant = self.inner.bind(py);
+            plant.call_method0("tick")?;
+            plant.call_method0("sample")?.extract()
+        })
+        .map_err(io::Error::other)?;
+        self.decode_sample(values)
+    }
+
+    pub fn disable(&self) -> io::Result<()> {
+        self.call("disable")
+    }
+
+    pub fn return_to_stand(
+        &self,
+        generation: u64,
+        record: impl Fn(serde_json::Value),
+    ) -> io::Result<()> {
+        let capture = |event: &str| -> io::Result<()> {
+            let sample = self.sample()?;
+            let joints: std::collections::BTreeMap<_, _> =
+                self.joints.iter().zip(&sample.positions).collect();
+            let frame = serde_json::json!({
+                "event": event,
+                "device_generation": generation,
+                "step": sample.pose.step,
+                "sampled_at_ns": sample.ns,
+                "root_position_m": sample.pose.position_world,
+                "root_orientation_wxyz": sample.root_orientation_wxyz,
+                "joint_positions_rad": joints,
+            });
+            record(frame);
+            Ok(())
+        };
+        capture("simulation_before_stand_reset")?;
+        self.call("return_to_stand")?;
+        capture("simulation_on_stand")
+    }
+
+    fn call(&self, name: &str) -> io::Result<()> {
+        Python::attach(|py| self.inner.bind(py).call_method0(name).map(drop))
+            .map_err(io::Error::other)
+    }
+}
+
+fn pose_frame(sample: &Sample) -> Frame {
+    Frame {
+        sampled_at_ns: sample.ns,
+        root_position_m: sample.pose.position_world,
+        root_orientation_wxyz: sample.root_orientation_wxyz,
+        angular_velocity_rad_s: sample.angular_velocity,
+        projected_gravity: sample.gravity,
+        joint_positions_rad: sample.positions.clone(),
+    }
+}
