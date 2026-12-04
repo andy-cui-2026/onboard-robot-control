@@ -141,7 +141,10 @@ it with the control service stopped, using
 
 ## Linux simulation provider
 
-Use a clean Git checkout on x86-64 Linux with the Robot Control GitHub
+For a ready-to-run simulator, start with the
+[Onboard MuJoCo simulator release](https://github.com/mimicverse/onboard/releases/tag/m3-linux-v0.2.0).
+The steps below build the Control provider used by Onboard. Use a clean Git
+checkout on x86-64 Linux with the Robot Control GitHub
 repository configured as `origin`. Install the Rust toolchain pinned in
 `rust-toolchain.toml`, a C compiler, GNU binutils, and CPython 3.12 with pip
 and `libpython3.12.so.1.0`. Set `CPYTHON` to the absolute interpreter path,
@@ -168,9 +171,9 @@ sed '/^actuator-model==/d' simulation/mujoco/requirements-linux-x86_64-cp312.txt
   --only-binary=:all: --require-hashes -r "$WHEEL_REQUIREMENTS" -d "$WHEELHOUSE"
 ```
 
-Obtain the locked Actuator Model 1.4.0 wheel or `actuator_model-1.4.0.tar.gz`
-from the matching distribution's build inputs. To rebuild the wheel, set
-`ACTUATOR_SDIST` to that archive and verify its SHA-256
+To rebuild the locked Actuator Model 1.4.0 wheel, download the
+[Actuator Model source archive](https://github.com/mimicverse/onboard/releases/download/m3-linux-v0.2.0/actuator_model-1.4.0.tar.gz).
+Set `ACTUATOR_SDIST` to that archive and verify its SHA-256
 `b52366389f2a510b65af2b54cf62311b3710c6fd488c8d68e466832e44668058`.
 
 ```sh
@@ -194,6 +197,11 @@ python3 ci/build_simulation.py --python "$CPYTHON" --control-sdk "$CONTROL_SDK" 
   --wheelhouse "$WHEELHOUSE" --target-dir "$CARGO_TARGET" --destination "$OUTPUT"
 (cd "$OUTPUT" && sha256sum --check SHA256SUMS)
 ```
+
+To reproduce the release ELF, use the release's
+[fixed-path build script](https://github.com/mimicverse/onboard/releases/download/m3-linux-v0.2.0/build-fixed-root.sh)
+with its matching source revision, inputs and toolchain. The script supplies
+the same absolute build paths in a private mount namespace.
 
 The output carries `bin/onboard-simulation-control`, its adjacent `build.json`,
 four directly importable CPython 3.12 Plant modules under
@@ -367,10 +375,11 @@ Core and the managed host consume the Hardware Interface SDK from
 The board executable and the PTY reference assembly use the HD1910 driver from
 this repository. The driver qualifies the configured write limits for each motor.
 
-The qualified fixture has a bounded receipt capacity. The backend exposes no
-safe receipt retirement operation. Long-running control awaits a verified
-retention and retirement contract. Fleet revocation returns a generation fence
-result. Handoff additionally requires a fresh stopped read of the granted joint scope.
+Each Fleet driver has a bounded receipt capacity. Continuous control retires
+confirmed position-cycle receipts after publication. It retains public motion
+receipts until their outcomes are durable. Fleet revocation returns a
+generation fence result. Ordinary handback also requires a fresh stopped
+read of the granted joint scope.
 The record preserves confirmed fencing for the original grant. After a process
 restart the Core can complete stopped handoff when the same device instance
 can qualify and fence the original generation, while original command adoption and prior release results
