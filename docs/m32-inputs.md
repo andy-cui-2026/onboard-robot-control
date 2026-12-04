@@ -7,10 +7,12 @@ SPDX-License-Identifier: GPL-3.0-only
 
 The Linux simulation package installs the four selected ONNX models and their
 manifests under `payload/models/<skill-id>/`. The shared posture reference is
-`payload/models/transitions/reference.json`. For the matching distribution,
-`m3.2-linux-policy-corresponding-source-cbc5c7f-60e10476.tar.gz` carries the
-original inputs, projection scripts and `PROJECTIONS-SHA256SUMS`. Its
-`source-manifest.json` identifies each deployment manifest.
+`payload/models/transitions/reference.json`. The
+[Onboard model archive](https://github.com/mimicverse/onboard/releases/download/m3-linux-v0.1.0/m3-onnx.tar.gz)
+contains `m3-onnx/corresponding-source/m3.2-linux-policy-corresponding-source-cbc5c7f-60e10476.tar.gz`.
+That source archive carries the original inputs, projection scripts and
+`PROJECTIONS-SHA256SUMS`. Its `source-manifest.json` identifies each deployment
+manifest.
 
 | Skill ID | Display name | Control policy contract |
 | --- | --- | --- |

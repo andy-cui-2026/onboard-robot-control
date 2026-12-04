@@ -118,6 +118,7 @@ Set `ENTRY` to the approved initial posture window JSON. It binds
 `angular_speed_rad_per_s`. The qualified model's HOME supplies the joint centre.
 
 ```sh
+ci/prepare.sh --all
 cargo run --locked -p onboard-robot-control-locomotion --example locomotion-artifact -- \
   "$ORT" ./export/model.onnx "$JOINTS" "$THREADS" export "$MODEL_VERSION" \
   > ./export/manifest.json
@@ -221,9 +222,10 @@ terminal control after the final target is adopted. Query the original Acquire
 for control status and use measured feedback to check the physical pose.
 
 Cancel skill requests `CancelLocomotion(grant)` with a new Release number.
-In simulation, confirmed handback on the same generation returns the robot to
-its support position. Automatic protection and ordinary Release preserve the
-last physical pose.
+In Native MuJoCo, Control fences the original writer, restores the world's
+initial stand pose and verifies the reset before confirming the cancellation
+receipt. Automatic protection and ordinary Release use stopped-feedback
+handback. See the [managed runtime contract](managed-runtime.md#manual-locomotion).
 
 ## Finite posture transitions
 
@@ -251,6 +253,7 @@ at entry, during settle, and from the first terminal slot onward. The configured
 tracking gravity limit applies throughout tracking.
 
 ```sh
+ci/prepare.sh --all
 cargo run --locked -p onboard-robot-control-locomotion --example locomotion-artifact -- \
   "$ORT" "$ONNX" "$JOINTS" "$THREADS" export-transition "$REVISION" "$POSTURE" \
   > manifest.json
