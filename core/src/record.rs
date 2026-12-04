@@ -35,6 +35,7 @@ pub(crate) struct OccupiedGrant {
     pub generation_fenced: bool,
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct GrantSettlement {
     pub id: u64,
     pub generation_fenced: bool,
@@ -131,7 +132,7 @@ fn kind(kind: Kind) -> &'static str {
 }
 
 impl Record {
-    pub fn open(path: &Path, feed: Arc<Feed>) -> io::Result<Self> {
+    pub fn open(path: &Path, feed: Arc<Feed>, cancel_resets: bool) -> io::Result<Self> {
         let exclusive = OpenOptions::new()
             .read(true)
             .write(true)
@@ -201,6 +202,40 @@ impl Record {
             ],
         )
         .map_err(io::Error::other)?;
+        if cancel_resets {
+            // The replacement Plant cannot finish a pending cancellation from an old world.
+            let tx = db.transaction().map_err(io::Error::other)?;
+            let mut statement = tx
+                .prepare("SELECT id, request FROM operations WHERE kind='release' AND outcome=?")
+                .map_err(io::Error::other)?;
+            let pending = statement
+                .query_map([pending], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+                })
+                .map_err(io::Error::other)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(io::Error::other)?;
+            drop(statement);
+            let denied = serde_json::to_vec(&Outcome::Denied(
+                "original simulation reset was not confirmed before restart".into(),
+            ))?;
+            for (id, request) in pending {
+                if matches!(
+                    serde_json::from_slice(&request)?,
+                    Request::Release {
+                        target: ReleaseTarget::CancelLocomotion(_),
+                        ..
+                    }
+                ) {
+                    tx.execute(
+                        "UPDATE operations SET outcome=? WHERE id=?",
+                        params![denied, id],
+                    )
+                    .map_err(io::Error::other)?;
+                }
+            }
+            tx.commit().map_err(io::Error::other)?;
+        }
         // The WAL writer stays open while sessions are served. The original
         // read-only connection never inherits the writer's retry interval.
         reader
@@ -458,6 +493,34 @@ impl Record {
             return Ok(None);
         };
         Ok(Some(decode_grant_request(&bytes)?))
+    }
+
+    pub fn failed_cancel(&self, source: &str, grant: u64, generation: u64) -> io::Result<bool> {
+        self.read(None, |db| {
+            let mut query = db
+                .prepare_cached(
+                    "SELECT request,outcome FROM operations
+                     WHERE source=? AND kind='release' ORDER BY id DESC",
+                )
+                .map_err(io::Error::other)?;
+            let mut releases = query.query([source]).map_err(io::Error::other)?;
+            while let Some(release) = releases.next().map_err(io::Error::other)? {
+                let request: Vec<u8> = release.get(0).map_err(io::Error::other)?;
+                if matches!(
+                    serde_json::from_slice(&request)?,
+                    Request::Release { target: ReleaseTarget::CancelLocomotion(id), .. } if id == grant
+                ) {
+                    let receipt: Vec<u8> = release.get(1).map_err(io::Error::other)?;
+                    return Ok(matches!(
+                        serde_json::from_slice(&receipt)?,
+                        Outcome::Closed {
+                            grant: id, device_generation: Some(device), handed_back: false, ..
+                        } if id == grant && device == generation
+                    ));
+                }
+            }
+            Ok(false)
+        })
     }
 
     /// Order the live gate reservation against withdrawal of the registered application.

@@ -28,7 +28,7 @@ use std::{
     path::Path,
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -114,6 +114,8 @@ struct State {
     torque: bool,
     enables: usize,
     revokes: usize,
+    reset_generation: Option<u64>,
+    resets: usize,
     retired: usize,
     last_write_ns: u64,
     writes: Vec<(Transaction, f64)>,
@@ -127,6 +129,7 @@ enum PauseAt {
     Admission,
     Adopted,
     BeforeRevoke,
+    Reset,
 }
 
 #[derive(Default)]
@@ -150,6 +153,9 @@ struct DeviceState {
     displaced: Arc<AtomicBool>,
     faulted: Arc<AtomicBool>,
     moving_after_stop: Arc<AtomicBool>,
+    fail_reset: Arc<AtomicBool>,
+    cancel_settlement_max_wait: Option<Duration>,
+    stop_reads: Arc<AtomicUsize>,
     stop_feedback: Arc<Mutex<Option<StopFeedbackOverride>>>,
     paused: Arc<(Mutex<PausedCycle>, Condvar)>,
 }
@@ -166,6 +172,35 @@ impl fmt::Display for InitialCycleError {
 impl std::error::Error for InitialCycleError {}
 
 impl DeviceState {
+    fn reset_cancel(
+        &self,
+        generation: u64,
+        protection_end: Instant,
+        reset_end: Instant,
+        fenced: &mut bool,
+    ) -> io::Result<()> {
+        if !*fenced {
+            self.revoke(generation, protection_end)?;
+            assert!(Instant::now() < protection_end);
+            *fenced = true;
+        }
+        self.pause_cycle(PauseAt::Reset);
+        if Instant::now() >= reset_end {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        let mut state = self.operations.lock().unwrap();
+        assert_eq!(state.generation, generation);
+        assert!(!state.torque);
+        if self.fail_reset.load(Ordering::Acquire) {
+            return Err(io::Error::other("fixture stand reset failed"));
+        }
+        if state.reset_generation != Some(generation) {
+            state.reset_generation = Some(generation);
+            state.resets += 1;
+        }
+        Ok(())
+    }
+
     fn pause_at(&self, point: PauseAt) {
         let (paused, _) = &*self.paused;
         paused.lock().unwrap().next = Some(point);
@@ -248,6 +283,7 @@ struct Fleet {
 }
 
 fn fixture_stop_read(fleet: &mut Fleet, end: Instant) -> io::Result<(joint::Batch, FleetStopTime)> {
+    fleet.state.stop_reads.fetch_add(1, Ordering::AcqRel);
     let (mut batch, time) = read_host_stop(fleet, end)?;
     if let Some(override_feedback) = *fleet.state.stop_feedback.lock().unwrap() {
         override_feedback(&mut batch);
@@ -492,6 +528,15 @@ fn open(
     state: DeviceState,
     notice: Option<Arc<FleetHandbackNotice>>,
 ) -> (Arc<Core<Fleet>>, Arc<BodyFeedback>) {
+    open_fixture(path, state, notice, None)
+}
+
+fn open_fixture(
+    path: &Path,
+    state: DeviceState,
+    notice: Option<Arc<FleetHandbackNotice>>,
+    reset: Option<onboard_robot_control_core::FleetCancelReset<DeviceState>>,
+) -> (Arc<Core<Fleet>>, Arc<BodyFeedback>) {
     let body = Arc::new(BodyFeedback::new(0.01).unwrap());
     let layout = layout();
     let mut modes = MODES
@@ -586,6 +631,7 @@ fn open(
             stop_confirmation: FleetStopConfirmation {
                 minimum_duration: Duration::from_millis(3),
                 max_sample_gap: Duration::from_millis(90),
+                cancel_settlement_max_wait: state.cancel_settlement_max_wait,
             },
         }),
         sources: [(
@@ -620,7 +666,8 @@ fn open(
             fixture_stop_read as onboard_robot_control_core::FleetStopRead<Fleet>,
         ))
     };
-    let core = Core::open_managed_fleet(binding, path, open, notice, true).unwrap();
+    let core = Core::open_managed_fleet_with_cancel_reset(binding, path, open, notice, reset, true)
+        .unwrap();
     (core, body)
 }
 
@@ -1975,6 +2022,775 @@ fn failed_stop_feedback_is_saved_on_each_original_release() {
     assert_eq!(query(&mut reader, Kind::Acquire, 1), recovered);
     drop(reader);
     worker.join().unwrap().unwrap();
+    drop(core);
+    let device = state.operations.lock().unwrap();
+    assert_eq!(
+        (device.generation, device.enables, device.revokes),
+        (1, 1, 1)
+    );
+    assert!(device.writes.is_empty());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn simulation_cancel_uses_verified_reset_after_an_ordinary_release() {
+    let root = std::env::temp_dir().join(format!("rc-simulation-reset-{}", std::process::id()));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&root)
+        .unwrap();
+    for (file, prior_stopped) in [("moving.sqlite", false), ("stopped.sqlite", true)] {
+        let path = root.join(file);
+        let state = DeviceState::default();
+        let open = || open_fixture(&path, state.clone(), None, Some(DeviceState::reset_cancel)).0;
+        let core = open();
+        let (mut owner, owner_worker) = session(&core);
+        let (grant, generation) = acquire_manual_mode(
+            &mut owner,
+            MODES[0],
+            Deadline::after(Duration::from_secs(3)).unwrap(),
+        );
+        assert!(matches!(
+            call(&mut owner, manual_enable(grant, 1)),
+            Outcome::Submitted { .. }
+        ));
+        state
+            .moving_after_stop
+            .store(!prior_stopped, Ordering::Release);
+        let ordinary = call(
+            &mut owner,
+            Request::Release {
+                number: 2,
+                target: ReleaseTarget::Grant(grant),
+            },
+        );
+        assert!(
+            matches!(&ordinary, Outcome::Closed { handed_back, .. } if *handed_back == prior_stopped)
+        );
+        let cancel = |number| Request::Release {
+            number,
+            target: ReleaseTarget::CancelLocomotion(grant),
+        };
+        drop(owner);
+        owner_worker.join().unwrap().unwrap();
+        let mut expired = execution_claim(Deadline::after(Duration::from_secs(1)).unwrap());
+        expired.until.ns = onboard_robot_control_sdk::monotonic_ns().saturating_sub(1);
+        let (mut expired_peer, expired_worker) = session_with_claim(&core, &expired);
+        assert!(matches!(
+            call(&mut expired_peer, cancel(3)),
+            Outcome::Denied(_)
+        ));
+        drop(expired_peer);
+        expired_worker.join().unwrap().unwrap();
+        assert_eq!(state.operations.lock().unwrap().resets, 0);
+
+        state.pause_at(PauseAt::Reset);
+        let (mut cancelling, cancel_worker) = session(&core);
+        RequestFrame::encode(&cancel(4))
+            .unwrap()
+            .write_to(&mut cancelling)
+            .unwrap();
+        state.wait_for_pause();
+        let (mut reader, reader_worker) = session(&core);
+        assert_eq!(query(&mut reader, Kind::Release, 4), Outcome::Pending);
+        assert_eq!(call(&mut reader, cancel(4)), Outcome::Pending);
+        assert_eq!(query(&mut reader, Kind::Release, 2), ordinary);
+        assert!(matches!(
+            call(
+                &mut reader,
+                acquire_manual_request(
+                    8,
+                    vec![MODES[0].into()],
+                    Deadline::after(Duration::from_millis(100)).unwrap()
+                )
+            ),
+            Outcome::Denied(_)
+        ));
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER reject_reset_receipt BEFORE INSERT ON operations
+             WHEN NEW.kind = 'release' AND NEW.number = '4'
+             BEGIN SELECT RAISE(ABORT, 'fixture reset ledger write failed'); END;",
+        )
+        .unwrap();
+        let reads = state.stop_reads.load(Ordering::Acquire);
+        state.resume();
+        assert_eq!(read_outcome(&mut cancelling).unwrap(), Outcome::Pending);
+        assert_eq!(query(&mut reader, Kind::Release, 4), Outcome::Pending);
+        assert_eq!(state.operations.lock().unwrap().resets, 1);
+        db.execute_batch("DROP TRIGGER reject_reset_receipt;")
+            .unwrap();
+        drop(db);
+        let finished = wait(|| {
+            let result = query(&mut reader, Kind::Release, 4);
+            (result != Outcome::Pending).then_some(result)
+        });
+        assert!(
+            matches!(&finished, Outcome::Closed { handed_back: true, device_generation: Some(device), evidence, .. }
+            if *device == generation && evidence.contains("initial stand pose verified"))
+        );
+        assert_eq!(query(&mut reader, Kind::Release, 2), ordinary);
+        assert_eq!(call(&mut reader, cancel(4)), finished);
+        assert_eq!(call(&mut reader, cancel(5)), finished);
+        assert_eq!(state.stop_reads.load(Ordering::Acquire), reads);
+        assert_eq!(state.operations.lock().unwrap().resets, 1);
+        assert_eq!(state.operations.lock().unwrap().revokes, 1);
+
+        state.moving_after_stop.store(false, Ordering::Release);
+        let next = call(
+            &mut reader,
+            acquire_manual_request(
+                9,
+                vec![MODES[0].into()],
+                Deadline::after(Duration::from_millis(200)).unwrap(),
+            ),
+        );
+        assert!(
+            matches!(next, Outcome::ManualLocomotionGranted { device_generation, .. } if device_generation > generation)
+        );
+        assert!(matches!(call(&mut reader, cancel(6)), Outcome::Denied(_)));
+        assert_eq!(state.operations.lock().unwrap().resets, 1);
+        drop(reader);
+        reader_worker.join().unwrap().unwrap();
+        drop(cancelling);
+        cancel_worker.join().unwrap().unwrap();
+        let end = Instant::now() + Duration::from_secs(1);
+        while core.drain().unwrap() != ManagedState::Drained {
+            assert!(Instant::now() < end, "the successor worker did not drain");
+            thread::sleep(Duration::from_millis(2));
+        }
+        core.join_workers().unwrap();
+        drop(core);
+
+        let core = open();
+        let (mut reader, worker) = session(&core);
+        assert_eq!(query(&mut reader, Kind::Release, 2), ordinary);
+        assert_eq!(call(&mut reader, cancel(4)), finished);
+        assert!(matches!(call(&mut reader, cancel(7)), Outcome::Denied(_)));
+        drop(reader);
+        worker.join().unwrap().unwrap();
+        assert_eq!(state.operations.lock().unwrap().resets, 1);
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn active_simulation_cancel_fences_without_sampling_and_preserves_reset_failure() {
+    let root =
+        std::env::temp_dir().join(format!("rc-active-simulation-reset-{}", std::process::id()));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&root)
+        .unwrap();
+    let state = DeviceState::default();
+    let (core, _) = open_fixture(
+        &root.join("control.sqlite"),
+        state.clone(),
+        None,
+        Some(DeviceState::reset_cancel),
+    );
+    let (mut owner, owner_worker) = session(&core);
+    let (grant, generation) = acquire_manual_mode(
+        &mut owner,
+        MODES[0],
+        Deadline::after(Duration::from_secs(3)).unwrap(),
+    );
+    assert!(matches!(
+        call(&mut owner, manual_enable(grant, 1)),
+        Outcome::Submitted { .. }
+    ));
+    state.moving_after_stop.store(true, Ordering::Release);
+    state.fail_reset.store(true, Ordering::Release);
+    let cancel = |number| Request::Release {
+        number,
+        target: ReleaseTarget::CancelLocomotion(grant),
+    };
+    let failed = call(&mut owner, cancel(4));
+    assert!(
+        matches!(&failed, Outcome::Closed { handed_back: false, evidence, .. }
+        if evidence.contains("fixture stand reset failed"))
+    );
+    assert_eq!(core.managed_state(), ManagedState::NeedsSettlement);
+    assert_eq!(state.stop_reads.load(Ordering::Acquire), 0);
+    assert_eq!(state.operations.lock().unwrap().resets, 0);
+    assert_eq!(state.operations.lock().unwrap().revokes, 1);
+    assert!(matches!(
+        call(
+            &mut owner,
+            manual_motion(grant, 2, manual_walk(MODES[0], 0.1))
+        ),
+        Outcome::Denied(_)
+    ));
+    state.fail_reset.store(false, Ordering::Release);
+    assert_eq!(call(&mut owner, cancel(4)), failed);
+    let recovered = call(&mut owner, cancel(5));
+    assert!(
+        matches!(&recovered, Outcome::Closed { handed_back: true, device_generation: Some(value), .. } if *value == generation)
+    );
+    assert_eq!(query(&mut owner, Kind::Release, 4), failed);
+    assert_eq!(state.stop_reads.load(Ordering::Acquire), 0);
+    let operations = state.operations.lock().unwrap();
+    assert_eq!((operations.revokes, operations.resets), (1, 1));
+    assert!(operations.writes.is_empty());
+    drop(operations);
+    drop(owner);
+    owner_worker.join().unwrap().unwrap();
+    assert_eq!(core.drain().unwrap(), ManagedState::Drained);
+    core.join_workers().unwrap();
+    drop(core);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn expired_simulation_cancel_keeps_the_original_fence_and_cannot_reset_a_retired_run() {
+    let root = std::env::temp_dir().join(format!(
+        "rc-expiring-simulation-reset-{}",
+        std::process::id()
+    ));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&root)
+        .unwrap();
+    for (file, original_expires) in [("cancel-cutoff.sqlite", false), ("run-cutoff.sqlite", true)] {
+        let state = DeviceState::default();
+        let (core, _) = open_fixture(
+            &root.join(file),
+            state.clone(),
+            None,
+            Some(DeviceState::reset_cancel),
+        );
+        let lifetime = if original_expires {
+            Duration::from_millis(250)
+        } else {
+            Duration::from_secs(3)
+        };
+        let authority_end = Deadline::after(lifetime).unwrap();
+        let (mut owner, owner_worker) =
+            session_with_claim(&core, &execution_claim(authority_end.clone()));
+        let (grant, generation) = acquire_manual_mode(
+            &mut owner,
+            MODES[0],
+            Deadline::after(Duration::from_millis(150)).unwrap(),
+        );
+        assert!(matches!(
+            call(&mut owner, manual_enable(grant, 1)),
+            Outcome::Submitted { .. }
+        ));
+        let request = Request::Release {
+            number: 4,
+            target: ReleaseTarget::CancelLocomotion(grant),
+        };
+        if original_expires {
+            let (mut reader, worker) = session(&core);
+            let natural = wait(|| {
+                let actual = query(&mut reader, Kind::Acquire, 1);
+                matches!(
+                    &actual,
+                    Outcome::Closed {
+                        handed_back: true,
+                        ..
+                    }
+                )
+                .then_some(actual)
+            });
+            assert!(
+                matches!(&natural, Outcome::Closed { device_generation: Some(value), .. } if *value == generation)
+            );
+            while onboard_robot_control_sdk::monotonic_ns() < authority_end.ns {
+                thread::sleep(Duration::from_millis(1));
+            }
+            let expired = call(&mut reader, request);
+            assert!(
+                matches!(&expired, Outcome::Denied(reason)
+                if reason.contains("original simulation authorization expired")),
+                "{expired:?}"
+            );
+            assert_eq!(query(&mut reader, Kind::Acquire, 1), natural);
+            drop(reader);
+            worker.join().unwrap().unwrap();
+        } else {
+            state.pause_at(PauseAt::BeforeRevoke);
+            let cutoff = Deadline::after(Duration::from_millis(60)).unwrap();
+            let (mut peer, worker) = session_with_claim(&core, &execution_claim(cutoff.clone()));
+            RequestFrame::encode(&request)
+                .unwrap()
+                .write_to(&mut peer)
+                .unwrap();
+            state.wait_for_pause();
+            while onboard_robot_control_sdk::monotonic_ns() < cutoff.ns {
+                thread::sleep(Duration::from_millis(1));
+            }
+            state.resume();
+            assert!(matches!(read_outcome(&mut peer).unwrap(),
+                Outcome::Closed { handed_back: false, device_generation: Some(value), .. } if value == generation));
+            drop(peer);
+            worker.join().unwrap().unwrap();
+        }
+        let operations = state.operations.lock().unwrap();
+        assert!(!operations.torque);
+        assert_eq!((operations.revokes, operations.resets), (1, 0));
+        drop(operations);
+        drop(owner);
+        owner_worker.join().unwrap().unwrap();
+        core.drain().unwrap();
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn simulation_cancel_preserves_an_ordinary_stop_waiting_for_its_ledger_write() {
+    let root =
+        std::env::temp_dir().join(format!("rc-simulation-stop-writer-{}", std::process::id()));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&root)
+        .unwrap();
+    ordinary_stop_and_cancel_race(&root.join("busy.sqlite"), false);
+    ordinary_stop_and_cancel_race(&root.join("failed.sqlite"), true);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+fn ordinary_stop_and_cancel_race(path: &Path, reject_commit: bool) {
+    let state = DeviceState::default();
+    let (core, _) = open_fixture(path, state.clone(), None, Some(DeviceState::reset_cancel));
+    let (mut owner, owner_worker) = session(&core);
+    let (grant, generation) = acquire_manual_mode(
+        &mut owner,
+        MODES[0],
+        Deadline::after(Duration::from_secs(3)).unwrap(),
+    );
+    assert!(matches!(
+        call(&mut owner, manual_enable(grant, 1)),
+        Outcome::Submitted { .. }
+    ));
+    state.moving_after_stop.store(true, Ordering::Release);
+    let db = rusqlite::Connection::open(path).unwrap();
+    if reject_commit {
+        db.execute_batch(
+            "CREATE TRIGGER reject_ordinary_receipt BEFORE INSERT ON operations
+             WHEN NEW.kind = 'release' AND NEW.number = '2'
+             BEGIN SELECT RAISE(ABORT, 'fixture ordinary Release write failed'); END;",
+        )
+        .unwrap();
+    } else {
+        db.execute_batch("BEGIN IMMEDIATE;").unwrap();
+    }
+    let ordinary = Request::Release {
+        number: 2,
+        target: ReleaseTarget::Grant(grant),
+    };
+    RequestFrame::encode(&ordinary)
+        .unwrap()
+        .write_to(&mut owner)
+        .unwrap();
+    if reject_commit {
+        assert_eq!(read_outcome(&mut owner).unwrap(), Outcome::Pending);
+        assert_eq!(
+            db.query_row(
+                "SELECT COUNT(*) FROM operations WHERE kind='release' AND number='2'",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            0
+        );
+    }
+    let until = Instant::now() + Duration::from_secs(1);
+    while core.managed_state() != ManagedState::NeedsSettlement {
+        assert!(
+            Instant::now() < until,
+            "ordinary stop did not publish feedback"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+    let (mut canceller, cancel_worker) = session(&core);
+    let cancel = Request::Release {
+        number: 4,
+        target: ReleaseTarget::CancelLocomotion(grant),
+    };
+    RequestFrame::encode(&cancel)
+        .unwrap()
+        .write_to(&mut canceller)
+        .unwrap();
+    let (mut reader, reader_worker) = session(&core);
+    if reject_commit {
+        assert_eq!(query(&mut reader, Kind::Release, 2), Outcome::Pending);
+        assert_eq!(call(&mut reader, ordinary.clone()), Outcome::Pending);
+    }
+    assert_eq!(
+        wait(
+            || (query(&mut reader, Kind::Release, 4) == Outcome::Pending)
+                .then_some(Outcome::Pending)
+        ),
+        Outcome::Pending
+    );
+    assert_eq!(state.operations.lock().unwrap().resets, 0);
+    db.execute_batch(if reject_commit {
+        "DROP TRIGGER reject_ordinary_receipt;"
+    } else {
+        "ROLLBACK;"
+    })
+    .unwrap();
+    drop(db);
+    let stopped = if reject_commit {
+        wait(|| {
+            let actual = query(&mut reader, Kind::Release, 2);
+            (actual != Outcome::Pending).then_some(actual)
+        })
+    } else {
+        read_outcome(&mut owner).unwrap()
+    };
+    assert!(
+        matches!(&stopped, Outcome::Closed { handed_back: false, device_generation: Some(value), evidence, .. }
+        if *value == generation && evidence.contains("still moving"))
+    );
+    let reset = read_outcome(&mut canceller).unwrap();
+    assert!(
+        matches!(&reset, Outcome::Closed { handed_back: true, device_generation: Some(value), .. } if *value == generation)
+    );
+    assert_eq!(query(&mut reader, Kind::Release, 2), stopped);
+    assert_eq!(call(&mut reader, ordinary), stopped);
+    assert_eq!(query(&mut reader, Kind::Release, 4), reset);
+    let operations = state.operations.lock().unwrap();
+    assert_eq!((operations.revokes, operations.resets), (1, 1));
+    drop(operations);
+    drop(owner);
+    drop(canceller);
+    drop(reader);
+    owner_worker.join().unwrap().unwrap();
+    cancel_worker.join().unwrap().unwrap();
+    reader_worker.join().unwrap().unwrap();
+}
+
+#[test]
+fn simulation_release_commit_remains_in_drain_after_a_joined_handback() {
+    let root =
+        std::env::temp_dir().join(format!("rc-simulation-reset-drain-{}", std::process::id()));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&root)
+        .unwrap();
+    let path = root.join("control.sqlite");
+    let state = DeviceState::default();
+    let (core, _) = open_fixture(&path, state.clone(), None, Some(DeviceState::reset_cancel));
+    let (mut owner, owner_worker) = session(&core);
+    let (grant, generation) = acquire_manual_mode(
+        &mut owner,
+        MODES[0],
+        Deadline::after(Duration::from_secs(3)).unwrap(),
+    );
+    assert!(matches!(
+        call(&mut owner, manual_enable(grant, 1)),
+        Outcome::Submitted { .. }
+    ));
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER reject_first_release BEFORE INSERT ON operations
+         WHEN NEW.kind = 'release' AND NEW.number = '2'
+         BEGIN SELECT RAISE(ABORT, 'fixture pending original Release'); END;",
+    )
+    .unwrap();
+    let release = |number| Request::Release {
+        number,
+        target: ReleaseTarget::Grant(grant),
+    };
+    assert_eq!(call(&mut owner, release(2)), Outcome::Pending);
+    let (mut peer, peer_worker) = session(&core);
+    let joined = call(&mut peer, release(3));
+    assert!(
+        matches!(&joined, Outcome::Closed { handed_back: true, device_generation: Some(value), .. } if *value == generation)
+    );
+    let reads = state.stop_reads.load(Ordering::Acquire);
+    assert_eq!(core.drain().unwrap(), ManagedState::Draining);
+    assert_eq!(query(&mut peer, Kind::Release, 2), Outcome::Pending);
+    assert_eq!(query(&mut peer, Kind::Release, 3), joined);
+    assert_eq!(
+        core.join_workers().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    db.execute_batch("DROP TRIGGER reject_first_release;")
+        .unwrap();
+    drop(db);
+    let saved = wait(|| {
+        let actual = query(&mut peer, Kind::Release, 2);
+        (actual != Outcome::Pending).then_some(actual)
+    });
+    assert_eq!(saved, joined);
+    assert_eq!(state.stop_reads.load(Ordering::Acquire), reads);
+    drop(owner);
+    drop(peer);
+    owner_worker.join().unwrap().unwrap();
+    peer_worker.join().unwrap().unwrap();
+    let end = Instant::now() + Duration::from_secs(1);
+    while core.drain().unwrap() != ManagedState::Drained {
+        assert!(
+            Instant::now() < end,
+            "the original Release worker did not drain"
+        );
+        thread::sleep(Duration::from_millis(2));
+    }
+    core.join_workers().unwrap();
+    let operations = state.operations.lock().unwrap();
+    assert_eq!((operations.revokes, operations.resets), (1, 0));
+    drop(operations);
+    drop(core);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn explicit_cancel_retry_waits_online_for_later_stopped_feedback() {
+    let root = std::env::temp_dir().join(format!("rc-online-cancel-{}", std::process::id()));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&root)
+        .unwrap();
+    for (file, settles, fail_commit, drain_pending) in [
+        ("stopped.sqlite", true, false, false),
+        ("moving.sqlite", false, false, false),
+        ("write-fault.sqlite", true, true, false),
+        ("drain.sqlite", true, false, true),
+    ] {
+        let path = root.join(file);
+        let state = DeviceState {
+            cancel_settlement_max_wait: Some(Duration::from_millis(750)),
+            ..DeviceState::default()
+        };
+        let notice = Arc::new(FleetHandbackNotice::default());
+        let (core, _) = open(&path, state.clone(), Some(Arc::clone(&notice)));
+        let (mut owner, owner_worker) = session(&core);
+        let (grant, generation) = acquire_manual(&mut owner);
+        assert!(matches!(
+            call(&mut owner, manual_enable(grant, 1)),
+            Outcome::Submitted { .. }
+        ));
+        state.moving_after_stop.store(true, Ordering::Release);
+        let cancel = |number| Request::Release {
+            number,
+            target: ReleaseTarget::CancelLocomotion(grant),
+        };
+        let initial = call(&mut owner, cancel(4));
+        assert!(matches!(initial, Outcome::Closed {
+            handed_back: false, device_generation: Some(device), ..
+        } if device == generation));
+        drop(owner);
+        owner_worker.join().unwrap().unwrap();
+
+        let (mut peer, peer_worker) = session(&core);
+        let started = Instant::now();
+        assert_eq!(call(&mut peer, cancel(5)), Outcome::Pending);
+        assert_eq!(query(&mut peer, Kind::Release, 5), Outcome::Pending);
+        assert_eq!(call(&mut peer, cancel(5)), Outcome::Pending);
+        // A new request that arrives before the result commits must join the
+        // same stop attempt and get its own durable terminal receipt.
+        if !settles {
+            assert_eq!(call(&mut peer, cancel(6)), Outcome::Pending);
+            assert_eq!(query(&mut peer, Kind::Release, 6), Outcome::Pending);
+        }
+        let db = rusqlite::Connection::open(&path).unwrap();
+        let pending: Vec<u8> = db
+            .query_row(
+                "SELECT outcome FROM operations WHERE kind='release' AND number='5'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Outcome>(&pending).unwrap(),
+            Outcome::Pending
+        );
+        if fail_commit {
+            db.execute_batch(
+                "CREATE TRIGGER reject_retry_terminal BEFORE UPDATE OF outcome ON operations
+                 WHEN OLD.kind = 'release' AND OLD.number = '5'
+                 BEGIN SELECT RAISE(ABORT, 'fixture deferred Cancel write failed'); END;",
+            )
+            .unwrap();
+        }
+        drop(peer);
+        peer_worker.join().unwrap().unwrap();
+
+        let (mut reader, reader_worker) = session(&core);
+        if drain_pending {
+            assert_eq!(core.drain().unwrap(), ManagedState::Draining);
+            assert!(matches!(
+                call(
+                    &mut reader,
+                    acquire_manual_request(
+                        9,
+                        vec![MODES[0].into()],
+                        Deadline::after(Duration::from_millis(300)).unwrap()
+                    )
+                ),
+                Outcome::Denied(_)
+            ));
+        }
+        if settles {
+            // The ordinary 200 ms protection window has passed. Fresh reads
+            // still see motion until this fixture actually stops.
+            thread::sleep(
+                (started + Duration::from_millis(275)).saturating_duration_since(Instant::now()),
+            );
+            assert_eq!(query(&mut reader, Kind::Release, 5), Outcome::Pending);
+            assert_eq!(notice.generation(), None);
+            state.moving_after_stop.store(false, Ordering::Release);
+        }
+        let retained_reads = fail_commit.then(|| {
+            let end = Instant::now() + Duration::from_secs(2);
+            while core.managed_state() != ManagedState::NeedsSettlement {
+                assert!(Instant::now() < end, "stop evidence did not reach the WAL");
+                thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(query(&mut reader, Kind::Release, 5), Outcome::Pending);
+            assert_eq!(notice.generation(), None);
+            let reads = state.stop_reads.load(Ordering::Acquire);
+            db.execute_batch("DROP TRIGGER reject_retry_terminal;")
+                .unwrap();
+            reads
+        });
+        let finished = if drain_pending {
+            wait(|| {
+                let result = query(&mut reader, Kind::Release, 5);
+                (result != Outcome::Pending).then_some(result)
+            })
+        } else {
+            let (mut waiter, waiter_worker) = session(&core);
+            let result = call(
+                &mut waiter,
+                Request::Wait {
+                    operation: Operation {
+                        kind: Kind::Release,
+                        number: 5,
+                    },
+                    condition: WaitCondition::Receipt,
+                    until: Deadline::after(Duration::from_secs(2)).unwrap(),
+                },
+            );
+            drop(waiter);
+            waiter_worker.join().unwrap().unwrap();
+            result
+        };
+        if let Some(reads) = retained_reads {
+            assert_eq!(state.stop_reads.load(Ordering::Acquire), reads);
+        }
+        drop(db);
+        assert!(matches!(&finished, Outcome::Closed {
+            device_generation: Some(device), handed_back, evidence, ..
+        } if *device == generation && *handed_back == settles
+            && evidence.contains(if settles { "continuous qualified torque-off" } else { "still moving" })));
+        assert_eq!(notice.generation(), settles.then_some(generation));
+        assert_eq!(query(&mut reader, Kind::Release, 4), initial);
+        assert_eq!(query(&mut reader, Kind::Release, 5), finished);
+        assert_eq!(call(&mut reader, cancel(5)), finished);
+        if !settles {
+            assert_eq!(query(&mut reader, Kind::Release, 6), finished);
+            assert_eq!(call(&mut reader, cancel(6)), finished);
+        }
+        drop(reader);
+        reader_worker.join().unwrap().unwrap();
+        state.moving_after_stop.store(false, Ordering::Release);
+        assert_eq!(core.drain().unwrap(), ManagedState::Drained);
+        core.join_workers().unwrap();
+        drop(core);
+
+        let (core, _) = open(&path, state.clone(), None);
+        let (mut reader, reader_worker) = session(&core);
+        assert_eq!(query(&mut reader, Kind::Release, 4), initial);
+        assert_eq!(query(&mut reader, Kind::Release, 5), finished);
+        if !settles {
+            assert_eq!(query(&mut reader, Kind::Release, 6), finished);
+            assert_eq!(call(&mut reader, cancel(6)), finished);
+        }
+        drop(reader);
+        reader_worker.join().unwrap().unwrap();
+        let device = state.operations.lock().unwrap();
+        assert_eq!(
+            (device.generation, device.enables, device.revokes),
+            (1, 1, 1)
+        );
+        assert!(device.writes.is_empty());
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn explicit_cancel_retry_reuses_stopped_feedback_after_a_failed_write() {
+    let root = std::env::temp_dir().join(format!("rc-cancel-retained-{}", std::process::id()));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&root)
+        .unwrap();
+    let path = root.join("control.sqlite");
+    let state = DeviceState {
+        cancel_settlement_max_wait: Some(Duration::from_millis(750)),
+        ..DeviceState::default()
+    };
+    let notice = Arc::new(FleetHandbackNotice::default());
+    let (core, _) = open(&path, state.clone(), Some(Arc::clone(&notice)));
+    let (mut owner, owner_worker) = session(&core);
+    let (grant, generation) = acquire_manual(&mut owner);
+    assert!(matches!(
+        call(&mut owner, manual_enable(grant, 1)),
+        Outcome::Submitted { .. }
+    ));
+    state.moving_after_stop.store(true, Ordering::Release);
+    let cancel = |number| Request::Release {
+        number,
+        target: ReleaseTarget::CancelLocomotion(grant),
+    };
+    let initial = call(&mut owner, cancel(4));
+    assert!(matches!(
+        initial,
+        Outcome::Closed {
+            handed_back: false,
+            ..
+        }
+    ));
+    state.moving_after_stop.store(false, Ordering::Release);
+
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER reject_stop_commit BEFORE UPDATE OF occupies ON operations
+         WHEN OLD.occupies = 1 AND NEW.occupies = 0
+         BEGIN SELECT RAISE(ABORT, 'fixture stopped feedback write failed'); END;",
+    )
+    .unwrap();
+    let (mut peer, peer_worker) = session(&core);
+    RequestFrame::encode(&Request::Release {
+        number: 3,
+        target: ReleaseTarget::Grant(grant),
+    })
+    .unwrap()
+    .write_to(&mut peer)
+    .unwrap();
+    assert_eq!(
+        read_outcome(&mut peer).unwrap_err().kind(),
+        io::ErrorKind::UnexpectedEof
+    );
+    assert!(
+        peer_worker
+            .join()
+            .unwrap()
+            .unwrap_err()
+            .to_string()
+            .contains("fixture stopped feedback write failed")
+    );
+    assert_eq!(notice.generation(), None);
+    let reads = state.stop_reads.load(Ordering::Acquire);
+    db.execute_batch("DROP TRIGGER reject_stop_commit;")
+        .unwrap();
+    drop(db);
+    let confirmed = call(&mut owner, cancel(5));
+    assert!(matches!(confirmed, Outcome::Closed {
+        handed_back: true, device_generation: Some(value), ..
+    } if value == generation));
+    assert_eq!(state.stop_reads.load(Ordering::Acquire), reads);
+    assert_eq!(notice.generation(), Some(generation));
+    assert_eq!(query(&mut owner, Kind::Release, 4), initial);
+    assert_eq!(query(&mut owner, Kind::Release, 5), confirmed);
+    drop(owner);
+    owner_worker.join().unwrap().unwrap();
+    assert_eq!(core.drain().unwrap(), ManagedState::Drained);
+    core.join_workers().unwrap();
     drop(core);
     let device = state.operations.lock().unwrap();
     assert_eq!(

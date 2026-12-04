@@ -11,8 +11,7 @@ mod snapshots;
 use onboard_hardware_sdk::joint::{Binding, Joint};
 use onboard_robot_control_assembly as locomotion;
 use onboard_robot_control_runtime::{
-    BodyFeedback, FleetHandbackNotice, FleetStopConfirmation, FleetTrackingPolicy, JointRange,
-    RuntimeHost,
+    BodyFeedback, FleetStopConfirmation, FleetTrackingPolicy, JointRange, RuntimeHost,
 };
 use rustix::thread::CpuSet;
 use serde::{Deserialize, Serialize};
@@ -239,11 +238,7 @@ impl Hardware {
         Ok((plant, ground))
     }
 
-    fn open(
-        self,
-        body: BodyFeedback,
-        handback: Arc<FleetHandbackNotice>,
-    ) -> io::Result<(fleet::Fleet, Option<motion::Provider>)> {
+    fn open(self, body: BodyFeedback) -> io::Result<(fleet::Fleet, Option<motion::Provider>)> {
         let observer_cpus = self
             .observer_cpus
             .as_deref()
@@ -289,7 +284,6 @@ impl Hardware {
             body,
             self.receipt_capacity,
             capture,
-            handback,
             observer_cpus,
         )?;
         Ok((fleet, provider))
@@ -373,9 +367,7 @@ fn main() -> io::Result<()> {
     let body = Cell::new(None);
     let fleet_layout = RefCell::new(Vec::new());
     let mut motion_provider = None;
-    let handback = Arc::new(FleetHandbackNotice::default());
-    let host = RuntimeHost::command_line().with_fleet_handback(Arc::clone(&handback));
-    host.run_fleet(
+    RuntimeHost::command_line().run_fleet_with_cancel_reset(
         |hardware: &Hardware, reserved| {
             if hardware.motion.as_ref().is_some_and(|settings| {
                 !settings.socket_path.is_absolute() || reserved.contains(&settings.socket_path)
@@ -409,7 +401,7 @@ fn main() -> io::Result<()> {
         },
         |hardware, deadline| {
             let feedback = body.take().ok_or_else(locomotion::missing_setup)?;
-            let (fleet, provider) = hardware.open(feedback, handback)?;
+            let (fleet, provider) = hardware.open(feedback)?;
             if std::time::Instant::now() >= deadline {
                 return Err(io::ErrorKind::TimedOut.into());
             }
@@ -439,5 +431,6 @@ fn main() -> io::Result<()> {
                 policy.prepare(&inputs, walk)
             })
         },
+        Some(fleet::Revocation::reset_cancel),
     )
 }

@@ -70,6 +70,25 @@ fn authority() -> Mutex<GateState> {
 }
 
 #[test]
+fn failed_stop_is_joinable_after_commit_while_the_claim_is_still_held() {
+    let authority = authority();
+    let gate = authority.lock().unwrap();
+    let owner = gate.phase.owner().unwrap();
+    let failed_stop = Outcome::Closed {
+        grant: owner.grant,
+        device_generation: owner.device,
+        handed_back: false,
+        evidence: "fleet still moving after torque-off".into(),
+    };
+    let claim = StopCheck::claim(&owner.stop_check).unwrap();
+    assert!(!owner.can_join_failed_stop(&failed_stop, false));
+    assert!(owner.can_join_failed_stop(&failed_stop, true));
+    assert!(!owner.can_join_failed_stop(&Outcome::Pending, true));
+    drop(claim);
+    assert!(owner.can_join_failed_stop(&failed_stop, false));
+}
+
+#[test]
 fn gate_busy_uses_the_send_deadline_and_remains_distinct_from_closed() {
     let authority = authority();
     let held = authority.lock().unwrap();

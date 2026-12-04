@@ -51,6 +51,18 @@ impl Owner {
         self.grant == other.grant && self.device == other.device
     }
 
+    fn can_join_failed_stop(&self, evidence: &Outcome, durable: bool) -> bool {
+        // Once the writer has committed this attempt, no worker will settle
+        // a new Pending receipt against it, even if the claim has yet to drop.
+        matches!(
+            evidence,
+            Outcome::Closed {
+                handed_back: false,
+                ..
+            }
+        ) && (durable || !self.stop_check.load(Ordering::Acquire))
+    }
+
     pub(super) fn authorized_until(&self) -> Option<u64> {
         self.until
             .as_ref()
@@ -240,6 +252,7 @@ pub(super) enum Gate {
         evidence: Arc<Outcome>,
         successor: Option<Owner>,
     },
+    Resetting(Resetting),
     Isolated,
 }
 impl Gate {
@@ -250,9 +263,17 @@ impl Gate {
             | Self::Closing { owner: o, .. }
             | Self::Settling { owner: o, .. }
             | Self::AwaitingHandoff { owner: o, .. } => Some(o),
+            Self::Resetting(reset) => reset.owner.as_ref(),
             _ => None,
         }
     }
+}
+
+pub(super) struct Resetting {
+    grant: u64,
+    owner: Option<Owner>,
+    authority_until: u64,
+    _check: Option<StopCheck>,
 }
 
 pub(super) enum ClosePlan {
@@ -266,6 +287,7 @@ pub(super) struct Protection {
     fenced: bool,
     claimed: bool,
     check: Option<StopCheck>,
+    finish_claim_after_publish: bool,
 }
 
 impl Protection {
@@ -275,6 +297,7 @@ impl Protection {
             fenced: false,
             claimed: false,
             check: None,
+            finish_claim_after_publish: true,
         }
     }
 }
@@ -302,7 +325,14 @@ pub(super) struct GateState {
     pub(super) phase: Gate,
     pub(super) admitting: bool,
     pub(super) operations: usize,
-    last_handback: Option<(u64, u64)>,
+    last_handback: Option<Handback>,
+}
+
+#[derive(Clone, Copy)]
+struct Handback {
+    grant: u64,
+    generation: u64,
+    authority_until: Option<u64>,
 }
 
 impl GateState {
@@ -878,6 +908,7 @@ impl<B: Device> Core<B> {
                     fenced: true,
                     claimed: false,
                     check: None,
+                    finish_claim_after_publish: true,
                 },
                 None,
             );
@@ -987,12 +1018,13 @@ impl<B: Device> Core<B> {
     }
 
     pub(super) fn release(
-        &self,
-        source: &str,
+        self: &Arc<Self>,
+        session: &SessionSource,
         number: u64,
         target: &ReleaseTarget,
         request: &Request,
     ) -> io::Result<Outcome> {
+        let source = session.identity.as_str();
         let key = (source.to_owned(), number);
         // Only requests awaiting durable completion live here. A SQLite writer cannot
         // delay the physical fence, and a concurrent conflicting retry cannot trigger it.
@@ -1014,6 +1046,17 @@ impl<B: Device> Core<B> {
             }
             pending.insert(key.clone(), target.clone());
         }
+        if let ReleaseTarget::CancelLocomotion(grant) = target
+            && let Some(reset) = self.fleet_cancel_reset
+        {
+            let result = self.cancel_simulation(session, *grant, request, reset);
+            // A worker owns the reservation if only the final WAL write remains.
+            if !matches!(&result, Ok(Outcome::Pending)) {
+                self.releasing.lock().unwrap().remove(&key);
+            }
+            return result;
+        }
+        let mut retrying = false;
         let result = (|| {
             let ticket = Some((source, request));
             let out = loop {
@@ -1038,6 +1081,23 @@ impl<B: Device> Core<B> {
                     .filter(|o| o.grant == grant && o.source == source)
                     .cloned();
                 if let Some(o) = owner {
+                    if matches!(target, ReleaseTarget::CancelLocomotion(_))
+                        && self.fleet_handback.is_some()
+                        && o.connection.is_some()
+                        && let DeviceBinding::Fleet(fleet) = &self.binding.config.device
+                        && let Some(budget) = fleet.stop_confirmation.cancel_settlement_max_wait
+                        && let Some(generation) = o.device
+                        && self.record.failed_cancel(source, grant, generation)?
+                        && self.defer_cancel(&o, request, budget)?
+                    {
+                        return Ok(Outcome::Pending);
+                    }
+                    if self.fleet_cancel_reset.is_some() {
+                        let (outcome, pending_commit) =
+                            self.close_simulation_release(&o, source, request)?;
+                        retrying = pending_commit;
+                        return Ok(outcome);
+                    }
                     return self.close(&o, ticket);
                 }
                 if matches!(record, Outcome::Pending) {
@@ -1063,8 +1123,398 @@ impl<B: Device> Core<B> {
             };
             self.settle_release(ticket, out)
         })();
-        self.releasing.lock().unwrap().remove(&key);
+        if !retrying {
+            self.releasing.lock().unwrap().remove(&key);
+        }
         result
+    }
+
+    fn close_simulation_release(
+        self: &Arc<Self>,
+        owner: &Owner,
+        source: &str,
+        request: &Request,
+    ) -> io::Result<(Outcome, bool)> {
+        let ticket = Some((source, request));
+        let plan = self.plan_close(owner, true, Instant::now());
+        let ClosePlan::Protected(owner, mut protection) = plan else {
+            return self
+                .settle_close_plan(owner, ticket, plan)
+                .map(|outcome| (outcome, false));
+        };
+        match self.commit_protection(&owner, &mut protection, ticket) {
+            Ok(outcome) => Ok((outcome, false)),
+            Err(error) if protection.check.is_none() => Err(error),
+            Err(_) => {
+                self.retry_release_commit(source, request, move |core, ticket| {
+                    core.commit_protection(&owner, &mut protection, Some(ticket))
+                        .map(drop)
+                });
+                Ok((Outcome::Pending, true))
+            }
+        }
+    }
+
+    fn cancel_simulation(
+        self: &Arc<Self>,
+        session: &SessionSource,
+        grant: u64,
+        request: &Request,
+        reset: crate::FleetCancelReset<B::Revocation>,
+    ) -> io::Result<Outcome> {
+        let source = session.identity.as_str();
+        let ticket = Some((source, request));
+        let Some((_, record)) = self.record.grant(source, &ReleaseTarget::Grant(grant))? else {
+            return self.settle_release(ticket, Outcome::NotFound);
+        };
+        let generation = match record {
+            Outcome::ManualLocomotionGranted {
+                device_generation, ..
+            }
+            | Outcome::Closed {
+                device_generation: Some(device_generation),
+                ..
+            } => device_generation,
+            _ => {
+                return self.settle_release(
+                    ticket,
+                    Outcome::Denied("original simulation generation is unconfirmed".into()),
+                );
+            }
+        };
+        let authorized = self
+            .record
+            .grant_request(source, grant)?
+            .as_ref()
+            .and_then(acquisition)
+            .is_some_and(|(binding, mode, _, _)| {
+                binding == self.binding.config.identity && session.modes.contains(mode)
+            });
+        let Some(authority) = session
+            .until
+            .filter(|_| authorized)
+            .and_then(|until| self.instant_at(until))
+        else {
+            return self.settle_release(
+                ticket,
+                Outcome::Denied("explicit simulation cancellation is not authorized".into()),
+            );
+        };
+        let protection_end = self.protection_end(Instant::now())?;
+        let (mut fenced, occupied, reset_end) = match self.reserve_simulation_reset(
+            source,
+            grant,
+            generation,
+            protection_end.min(authority),
+        ) {
+            Ok(reservation) => reservation,
+            Err(error) => return self.settle_release(ticket, Outcome::Denied(error.into())),
+        };
+        let result = reset(
+            &self.revoke,
+            generation,
+            protection_end,
+            reset_end,
+            &mut fenced,
+        )
+        .and_then(|()| {
+            if Instant::now() > reset_end {
+                Err(io::ErrorKind::TimedOut.into())
+            } else if !fenced {
+                Err(io::Error::other("simulation writer was not fenced"))
+            } else {
+                Ok(())
+            }
+        });
+        if !fenced {
+            let owner = self.gate.lock().unwrap().phase.owner().cloned();
+            if let Some(owner) = owner {
+                // An expired reset cannot consume the original protection reserve.
+                let _ = B::stop(self, &owner, protection_end, &mut fenced, false);
+            }
+        }
+        let outcome = Arc::new(Outcome::Closed {
+            grant,
+            device_generation: Some(generation),
+            handed_back: result.is_ok(),
+            evidence: result.map_or_else(
+                |error| format!("simulation reset unconfirmed: {error}"),
+                |()| "simulation writer fenced, torque off and initial stand pose verified".into(),
+            ),
+        });
+        let settlement = occupied.then_some(GrantSettlement {
+            id: grant,
+            generation_fenced: fenced,
+        });
+        if self
+            .commit_simulation_reset((source, request), settlement, &outcome)
+            .is_ok()
+        {
+            return Ok(Arc::unwrap_or_clone(outcome));
+        }
+        self.retry_release_commit(source, request, move |core, ticket| {
+            core.commit_simulation_reset(ticket, settlement, &outcome)
+        });
+        Ok(Outcome::Pending)
+    }
+
+    fn retry_release_commit(
+        self: &Arc<Self>,
+        source: &str,
+        request: &Request,
+        mut commit: impl FnMut(&Self, (&str, &Request)) -> io::Result<()> + Send + 'static,
+    ) {
+        let Request::Release { number, .. } = request else {
+            unreachable!()
+        };
+        let key = (source.to_owned(), *number);
+        let request = request.clone();
+        let core = Arc::clone(self);
+        self.gate.lock().unwrap().operations += 1;
+        self.spawn_worker(move || {
+            let _operation = OperationInFlight(&core.gate);
+            // The physical result is fixed. Only the original ledger write is retried.
+            while commit(&core, (&key.0, &request)).is_err() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            core.releasing.lock().unwrap().remove(&key);
+        });
+    }
+
+    fn reserve_simulation_reset(
+        &self,
+        source: &str,
+        grant: u64,
+        generation: u64,
+        end: Instant,
+    ) -> Result<(bool, bool, Instant), &'static str> {
+        loop {
+            let mut gate = self.gate.lock().unwrap();
+            if Instant::now() >= end || !gate.admitting {
+                return Err("explicit simulation cancellation admission expired");
+            }
+            let matches = |owner: &Owner| {
+                owner.grant == grant && owner.device == Some(generation) && owner.source == source
+            };
+            let authority = |until: Option<u64>| {
+                let until = until
+                    .filter(|until| *until > monotonic_ns())
+                    .ok_or("original simulation authorization expired")?;
+                let cutoff = self
+                    .instant_at(until)
+                    .ok_or("invalid original simulation authorization")?;
+                Ok::<_, &'static str>((until, end.min(cutoff)))
+            };
+            if let Gate::AwaitingHandoff {
+                owner,
+                evidence,
+                fenced,
+                successor: None,
+                durable: false,
+            } = &gate.phase
+                && matches(owner)
+                && !owner.stop_check.load(Ordering::Acquire)
+            {
+                // Automatic protection has no Release ticket. Its captured
+                // result still has to commit before a reset can replace it.
+                let owner = owner.clone();
+                let protection = Protection {
+                    fenced: *fenced,
+                    outcome: Arc::clone(evidence),
+                    claimed: false,
+                    check: None,
+                    finish_claim_after_publish: true,
+                };
+                drop(gate);
+                self.settle_protection(&owner, protection, None)
+                    .map_err(|_| "original simulation protection is awaiting the ledger")?;
+                continue;
+            }
+            let ready = match &gate.phase {
+                Gate::Free => {
+                    let Some(last) = gate
+                        .last_handback
+                        .filter(|last| last.grant == grant && last.generation == generation)
+                    else {
+                        return Err("original simulation generation no longer owns the world");
+                    };
+                    let (authority_until, reset_end) = authority(last.authority_until)?;
+                    gate.phase = Gate::Resetting(Resetting {
+                        grant,
+                        owner: None,
+                        authority_until,
+                        _check: None,
+                    });
+                    return Ok((true, false, reset_end));
+                }
+                Gate::Open(owner) if matches(owner) => Some((owner, false)),
+                Gate::AwaitingHandoff {
+                    owner,
+                    fenced,
+                    successor: None,
+                    durable,
+                    ..
+                } if matches(owner) => (*durable).then_some((owner, *fenced)),
+                Gate::Closing {
+                    owner,
+                    successor: None,
+                    ..
+                }
+                | Gate::Settling {
+                    owner,
+                    successor: None,
+                    ..
+                } if matches(owner) => None,
+                Gate::Resetting(prior) if prior.grant == grant => None,
+                _ => return Err("original simulation generation no longer owns the world"),
+            };
+            if let Some((owner, fenced)) = ready
+                && let Some(check) = StopCheck::claim(&owner.stop_check)
+            {
+                let owner = owner.clone();
+                let (authority_until, reset_end) = authority(owner.authorized_until())?;
+                self.close_gate(&mut gate.phase, &owner, None, fenced);
+                gate.phase = Gate::Resetting(Resetting {
+                    grant,
+                    owner: Some(owner),
+                    authority_until,
+                    _check: Some(check),
+                });
+                return Ok((fenced, true, reset_end));
+            }
+            drop(gate);
+            std::thread::sleep(
+                Duration::from_millis(1).min(end.saturating_duration_since(Instant::now())),
+            );
+        }
+    }
+
+    fn commit_simulation_reset(
+        &self,
+        ticket: (&str, &Request),
+        settlement: Option<GrantSettlement>,
+        outcome: &Arc<Outcome>,
+    ) -> io::Result<()> {
+        let Outcome::Closed {
+            grant,
+            device_generation: Some(generation),
+            handed_back,
+            ..
+        } = &**outcome
+        else {
+            unreachable!("simulation reset always has a generation");
+        };
+        self.record.settle_current(
+            Some(ticket),
+            || (Arc::clone(outcome), settlement),
+            |_, _, durable, _| {
+                if !durable {
+                    return;
+                }
+                let mut gate = self.gate.lock().unwrap();
+                let Gate::Resetting(reset) = &mut gate.phase else {
+                    unreachable!("reset owns the gate")
+                };
+                let owner = reset.owner.take();
+                let authority_until = Some(reset.authority_until);
+                gate.phase = match (owner, handed_back) {
+                    (Some(owner), false) => Gate::AwaitingHandoff {
+                        owner,
+                        fenced: settlement.unwrap().generation_fenced,
+                        evidence: Arc::clone(outcome),
+                        successor: None,
+                        durable: true,
+                    },
+                    (_, true) => {
+                        gate.last_handback = Some(Handback {
+                            grant: *grant,
+                            generation: *generation,
+                            authority_until,
+                        });
+                        Gate::Free
+                    }
+                    (None, false) => Gate::Free,
+                };
+            },
+        )?;
+        Ok(())
+    }
+
+    fn defer_cancel(
+        self: &Arc<Self>,
+        owner: &Owner,
+        request: &Request,
+        budget: Duration,
+    ) -> io::Result<bool> {
+        let end = Instant::now()
+            .checked_add(budget)
+            .ok_or_else(|| invalid("invalid explicit Cancel settlement budget"))?;
+        let (check, previous, durable) = {
+            let mut gate = self.gate.lock().unwrap();
+            let Gate::AwaitingHandoff {
+                owner: current,
+                fenced: true,
+                evidence,
+                successor: None,
+                durable,
+            } = &gate.phase
+            else {
+                return Ok(false);
+            };
+            if !gate.admitting
+                || !current.same_generation(owner)
+                || !matches!(
+                    &**evidence,
+                    Outcome::Closed {
+                        handed_back: false,
+                        ..
+                    }
+                )
+            {
+                return Ok(false);
+            }
+            let Some(check) = StopCheck::claim(&current.stop_check) else {
+                return Ok(false);
+            };
+            let previous = Arc::clone(evidence);
+            let durable = *durable;
+            self.close_gate(&mut gate.phase, owner, None, true);
+            (check, previous, durable)
+        };
+        if let Err(error) =
+            self.settle_protection(owner, Protection::pending(), Some((&owner.source, request)))
+        {
+            let mut gate = self.gate.lock().unwrap();
+            if matches!(&gate.phase, Gate::Closing { owner: current, .. } if current.same_generation(owner))
+            {
+                gate.phase = Gate::AwaitingHandoff {
+                    owner: owner.clone(),
+                    evidence: previous,
+                    successor: None,
+                    fenced: true,
+                    durable,
+                };
+            }
+            return Err(error);
+        }
+
+        // One bounded stop check continues independently of the requesting peer.
+        // The original release stays queryable after the requesting peer closes.
+        let core = Arc::clone(self);
+        let owner = owner.clone();
+        self.spawn_worker(move || {
+            let mut protection = core.stop_with_claim(&owner, true, Ok(end), true, true, check);
+            protection.finish_claim_after_publish = false;
+            // Retry only the WAL commit. The stored outcome contains the
+            // result from the original window, even after that window ends.
+            while core
+                .commit_protection(&owner, &mut protection, None)
+                .is_err()
+            {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        Ok(true)
     }
 
     fn withdrawn(grant: u64) -> Outcome {
@@ -1078,7 +1528,9 @@ impl<B: Device> Core<B> {
 
     fn publish_cancel(&self, gate: &GateState, cancelled: Option<(u64, u64)>) {
         if let Some((grant, generation)) = cancelled
-            && gate.last_handback == cancelled
+            && gate
+                .last_handback
+                .is_some_and(|last| last.grant == grant && last.generation == generation)
             && gate.phase.owner().is_none_or(|owner| owner.grant == grant)
             && let Some(notice) = &self.fleet_handback
         {
@@ -1167,9 +1619,13 @@ impl<B: Device> Core<B> {
         let fenced = match gate.phase {
             Gate::Closing { .. }
             | Gate::Settling { .. }
+            | Gate::Resetting(_)
             | Gate::AwaitingHandoff {
                 successor: Some(_), ..
             } => return ClosePlan::Pending(current.clone()),
+            Gate::AwaitingHandoff { .. } if current.stop_check.load(Ordering::Acquire) => {
+                return ClosePlan::Pending(current.clone());
+            }
             Gate::AwaitingHandoff { .. } if !release && gate.admitting => {
                 return ClosePlan::Finished;
             }
@@ -1195,6 +1651,7 @@ impl<B: Device> Core<B> {
                     fenced,
                     claimed: true,
                     check: None,
+                    finish_claim_after_publish: true,
                 },
             );
         }
@@ -1224,7 +1681,17 @@ impl<B: Device> Core<B> {
         ticket: Option<(&str, &Request)>,
         started: Instant,
     ) -> io::Result<Outcome> {
-        let out = match self.plan_close(owner, ticket.is_some(), started) {
+        let plan = self.plan_close(owner, ticket.is_some(), started);
+        self.settle_close_plan(owner, ticket, plan)
+    }
+
+    fn settle_close_plan(
+        &self,
+        owner: &Owner,
+        ticket: Option<(&str, &Request)>,
+        plan: ClosePlan,
+    ) -> io::Result<Outcome> {
+        let out = match plan {
             ClosePlan::Protected(owner, protection) => {
                 return self.settle_protection(&owner, protection, ticket);
             }
@@ -1258,7 +1725,7 @@ impl<B: Device> Core<B> {
     fn protect_device(
         &self,
         owner: &Owner,
-        mut fenced: bool,
+        fenced: bool,
         started: Instant,
         claimed: bool,
         recover: bool,
@@ -1266,8 +1733,27 @@ impl<B: Device> Core<B> {
         let Some(check) = StopCheck::claim(&owner.stop_check) else {
             return Protection::pending();
         };
+        self.stop_with_claim(
+            owner,
+            fenced,
+            self.protection_end(started),
+            claimed,
+            recover,
+            check,
+        )
+    }
+
+    fn stop_with_claim(
+        &self,
+        owner: &Owner,
+        mut fenced: bool,
+        end: io::Result<Instant>,
+        claimed: bool,
+        recover: bool,
+        check: StopCheck,
+    ) -> Protection {
         let result = (|| {
-            let end = self.protection_end(started)?;
+            let end = end?;
             let evidence = B::stop(self, owner, end, &mut fenced, recover)?;
             if Instant::now() > end {
                 return Err(invalid("handoff evidence missed deadline"));
@@ -1294,6 +1780,9 @@ impl<B: Device> Core<B> {
             fenced,
             claimed,
             check: Some(check),
+            // Keep an ordinary simulation stop's receipt ordered before any
+            // explicit reset can publish a different outcome for this grant.
+            finish_claim_after_publish: self.fleet_cancel_reset.is_none(),
         }
     }
 
@@ -1303,6 +1792,7 @@ impl<B: Device> Core<B> {
             fenced,
             claimed,
             check,
+            finish_claim_after_publish,
         } = protection;
         let stopped = matches!(
             &**outcome,
@@ -1362,9 +1852,11 @@ impl<B: Device> Core<B> {
                 durable: false,
             }
         };
-        // Release the verification claim after publishing its result, so a
-        // blocked ledger cannot keep a later stopped-feedback retry out.
-        check.take();
+        // A deferred cancellation owns its attempt through the original
+        // receipt's commit. Later retries must join that receipt first.
+        if *finish_claim_after_publish {
+            check.take();
+        }
     }
 
     pub(super) fn settle_protection(
@@ -1373,7 +1865,16 @@ impl<B: Device> Core<B> {
         mut protection: Protection,
         ticket: Option<(&str, &Request)>,
     ) -> io::Result<Outcome> {
-        self.publish_protection(&mut self.gate.lock().unwrap(), owner, &mut protection);
+        self.commit_protection(owner, &mut protection, ticket)
+    }
+
+    fn commit_protection(
+        &self,
+        owner: &Owner,
+        protection: &mut Protection,
+        ticket: Option<(&str, &Request)>,
+    ) -> io::Result<Outcome> {
+        self.publish_protection(&mut self.gate.lock().unwrap(), owner, protection);
         // Withdrawal can start while the Acquire has yet to publish its
         // device generation. A read-only join still belongs to that grant.
         let joins_grant = owner.device.is_none() && *protection.outcome == Outcome::Pending;
@@ -1427,14 +1928,7 @@ impl<B: Device> Core<B> {
                         ..
                     } if matches_owner(current)
                         && (Arc::ptr_eq(evidence, &protection.outcome)
-                            || (!owner.stop_check.load(Ordering::Acquire)
-                                && matches!(
-                                    &**evidence,
-                                    Outcome::Closed {
-                                        handed_back: false,
-                                        ..
-                                    }
-                                ))) =>
+                            || current.can_join_failed_stop(evidence, *durable)) =>
                     {
                         (
                             Arc::clone(evidence),
@@ -1486,7 +1980,11 @@ impl<B: Device> Core<B> {
                         } = &**outcome
                             && current.device == Some(*generation)
                         {
-                            gate.last_handback = Some((*grant, *generation));
+                            gate.last_handback = Some(Handback {
+                                grant: *grant,
+                                generation: *generation,
+                                authority_until: current.authorized_until(),
+                            });
                             self.publish_cancel(&gate, cancelled);
                         }
                         gate.phase = successor.map_or(Gate::Free, Gate::Opening);

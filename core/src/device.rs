@@ -43,6 +43,10 @@ pub enum FleetStopTime {
 /// Axis observations must begin during this call and finish by its deadline.
 pub type FleetStopRead<B> = fn(&mut B, Instant) -> io::Result<(joint::Batch, FleetStopTime)>;
 
+/// Isolate with the protection deadline, then verify a reset before the authorization deadline.
+/// The caller owns the Core gate; the provider must also exclude newer device writers.
+pub type FleetCancelReset<R> = fn(&R, u64, Instant, Instant, &mut bool) -> io::Result<()>;
+
 /// The latest explicit cancellation with durable handback for an assembled fleet.
 #[derive(Default)]
 pub struct FleetHandbackNotice {
@@ -299,13 +303,17 @@ impl<B: FleetControl + Send + 'static> Device for B {
             if start >= end {
                 return Err(io::ErrorKind::TimedOut.into());
             }
+            let read_end = core.protection_end(start)?.min(end);
             let (batch, time) = {
                 let mut fleet = core
                     .ordinary
                     .try_lock()
                     .map_err(|_| io::ErrorKind::WouldBlock)?;
-                (core.stop_read)(&mut *fleet, end)?
+                (core.stop_read)(&mut *fleet, read_end)?
             };
+            if read_end < end && Instant::now() > read_end {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
             let stopped = match binding.samples(
                 &core.joints,
                 &batch,

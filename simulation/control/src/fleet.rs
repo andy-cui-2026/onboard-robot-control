@@ -8,7 +8,7 @@ use onboard_hardware_sdk::{
         FleetReceipt, FleetRevocation,
     },
 };
-use onboard_robot_control_runtime::{BodyFeedback, FleetHandbackNotice, FleetStopTime};
+use onboard_robot_control_runtime::{BodyFeedback, FleetStopTime};
 use onboard_robot_control_sdk::{BodyObservation, monotonic_ns};
 use parking_lot::{Condvar, Mutex, MutexGuard};
 use std::{
@@ -41,8 +41,14 @@ struct Device {
     plant: Plant,
     sample: Option<Arc<Sample>>,
     passive: Option<PassiveClock>,
+    fenced: Option<Fenced>,
     fault: Option<io::Error>,
     stopping: bool,
+}
+
+struct Fenced {
+    generation: u64,
+    reset: bool,
 }
 
 struct Shared {
@@ -50,7 +56,6 @@ struct Shared {
     device: Mutex<Device>,
     changed: SampleChange,
     writer: Mutex<Option<Writer>>,
-    handback: Arc<FleetHandbackNotice>,
     stand_log: mpsc::SyncSender<serde_json::Value>,
     capture: Option<Arc<Capture>>,
 }
@@ -143,36 +148,6 @@ fn invalid(message: &str) -> io::Error {
 }
 
 impl Shared {
-    // Control publishes only after the original explicit cancellation and
-    // its stopped handback are durable. Keep the reset in the same device
-    // boundary as passive physics and writer admission.
-    fn return_after_cancel(&self, device: &mut Device) {
-        let Some(generation) = device
-            .passive
-            .as_ref()
-            .and_then(|clock| clock.stopped_generation)
-        else {
-            return;
-        };
-        if device.fault.is_some()
-            || self.handback.generation() != Some(generation)
-            || self.writer.lock().is_some()
-        {
-            return;
-        }
-        device.passive = None;
-        device.sample = None;
-        let record = |event| {
-            let _ = self.stand_log.try_send(event);
-        };
-        if let Err(error) = device.plant.return_to_stand(generation, record) {
-            record(serde_json::json!({"event":"simulation_stand_reset_failed",
-                "device_generation":generation, "error":error.to_string()}));
-            device.fault = Some(error);
-        }
-        self.changed.notify();
-    }
-
     fn run_passive(&self) {
         let mut next_idle_pose = Instant::now();
         loop {
@@ -180,7 +155,6 @@ impl Shared {
             if device.stopping {
                 return;
             }
-            self.return_after_cancel(&mut device);
             let started = Instant::now();
             let Some(next) = device.passive.as_ref().map(|clock| clock.next) else {
                 if device.fault.is_some()
@@ -253,8 +227,7 @@ impl Shared {
     }
 
     fn available_device(&self, deadline: Instant) -> io::Result<MutexGuard<'_, Device>> {
-        let mut device = device_before(self, deadline)?;
-        self.return_after_cancel(&mut device);
+        let device = device_before(self, deadline)?;
         if let Some(fault) = &device.fault {
             return Err(io::Error::new(fault.kind(), fault.to_string()));
         }
@@ -350,6 +323,10 @@ impl FleetRevocation for Revocation {
                     Some((capture, deadline_ns))
                 });
             device.plant.disable()?;
+            device.fenced = Some(Fenced {
+                generation,
+                reset: false,
+            });
             if let Some((capture, deadline_ns)) = stop {
                 capture
                     .stop
@@ -383,6 +360,62 @@ impl FleetRevocation for Revocation {
     }
 }
 
+impl Revocation {
+    pub fn reset_cancel(
+        &self,
+        generation: u64,
+        protection_end: Instant,
+        reset_end: Instant,
+        fenced: &mut bool,
+    ) -> io::Result<()> {
+        if !*fenced {
+            self.revoke_all(generation, protection_end)?;
+            *fenced = true;
+        }
+        let shared = &self.0;
+        let mut device = device_before(shared, reset_end)?;
+        // A new acquisition invalidates the previous fence while holding
+        // this same device lock. The old generation then has no reset path.
+        let Some(previous) = device
+            .fenced
+            .as_ref()
+            .filter(|fence| fence.generation == generation)
+        else {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        };
+        if shared.writer.lock().is_some() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        if previous.reset {
+            return Ok(());
+        }
+        before(reset_end)?;
+        let result = device
+            .plant
+            .return_to_stand(generation, reset_end, |event| {
+                let _ = shared.stand_log.try_send(event);
+            });
+        match result {
+            Ok(sample) => {
+                device.fenced.as_mut().unwrap().reset = true;
+                device.passive = None;
+                device.fault = None;
+                device.sample = Some(Arc::new(sample));
+            }
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => return Err(error),
+            Err(error) => {
+                device.passive = None;
+                device.sample = None;
+                device.fault = Some(io::Error::new(error.kind(), error.to_string()));
+                shared.changed.notify();
+                return Err(error);
+            }
+        }
+        shared.changed.notify();
+        Ok(())
+    }
+}
+
 impl Fleet {
     pub fn new(
         plant: Plant,
@@ -390,7 +423,6 @@ impl Fleet {
         body: BodyFeedback,
         receipt_capacity: NonZeroUsize,
         capture: Option<Arc<Capture>>,
-        handback: Arc<FleetHandbackNotice>,
         observer_cpus: Option<rustix::thread::CpuSet>,
     ) -> io::Result<Self> {
         if plant.timestep.is_zero() {
@@ -414,12 +446,12 @@ impl Fleet {
                 plant,
                 sample: None,
                 passive: None,
+                fenced: None,
                 fault: None,
                 stopping: false,
             }),
             changed: SampleChange::default(),
             writer: Mutex::new(None),
-            handback,
             stand_log,
             capture,
         });
@@ -473,7 +505,7 @@ impl Fleet {
     }
 
     fn acquire_scope(&mut self, scope: Vec<usize>, deadline: Instant) -> io::Result<u64> {
-        let _device = self.revocation.0.available_device(deadline)?;
+        let mut device = self.revocation.0.available_device(deadline)?;
         let mut writer = self.revocation.0.writer.lock();
         if writer.is_some() {
             return Err(io::ErrorKind::WouldBlock.into());
@@ -482,6 +514,7 @@ impl Fleet {
             .generation
             .checked_add(1)
             .ok_or_else(|| io::Error::other("Writer generation exhausted"))?;
+        device.fenced = None;
         *writer = Some(Writer {
             generation: self.generation,
             scope,

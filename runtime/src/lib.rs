@@ -14,8 +14,8 @@ pub use fleet_policy::{
 use onboard_hardware_sdk::{gimbal, joint::FleetControl};
 use onboard_robot_control_core::{Core, GimbalDevice, ManagedHardware, ObservationPermit};
 pub use onboard_robot_control_core::{
-    FleetHandbackNotice, FleetStopConfirmation, FleetStopRead, FleetStopTime, GimbalBody,
-    JointRange, ReferenceKind, read_host_stop,
+    FleetCancelReset, FleetHandbackNotice, FleetStopConfirmation, FleetStopRead, FleetStopTime,
+    GimbalBody, JointRange, ReferenceKind, read_host_stop,
 };
 use onboard_robot_control_sdk::{Client, ManagedState, Management};
 use serde::{Serialize, de::DeserializeOwned};
@@ -279,15 +279,57 @@ impl<'a> RuntimeHost<'a> {
         PreparePolicy: FnMut(&str, Policy) -> io::Result<FleetPolicy>,
         Backend: FleetControl + Send + 'static,
     {
+        self.run_fleet_with_cancel_reset(
+            validate_endpoints,
+            prepare_fleet,
+            open_fleet,
+            classify_policy,
+            prepare_policies,
+            None,
+        )
+    }
+
+    /// Run a Fleet whose simulation can verify a reset on explicit cancellation.
+    pub fn run_fleet_with_cancel_reset<Input, Prepared, Backend, Policy, Setup, PreparePolicy>(
+        self,
+        validate_endpoints: impl FnOnce(&Input, &BTreeSet<PathBuf>) -> io::Result<()>,
+        prepare_fleet: impl FnOnce(
+            Input,
+            FleetStopConfirmation,
+        ) -> io::Result<(Prepared, Vec<(String, JointRange)>)>,
+        open_fleet: impl FnOnce(Prepared, Instant) -> io::Result<(Backend, FleetStopRead<Backend>)>,
+        classify_policy: impl Fn(&Policy) -> (ReferenceKind, bool),
+        prepare_policies: impl FnOnce(
+            Option<Setup>,
+            Instant,
+            &[FleetTrackingPolicy<&Policy>],
+        ) -> io::Result<PreparePolicy>,
+        cancel_reset: Option<FleetCancelReset<Backend::Revocation>>,
+    ) -> io::Result<()>
+    where
+        Input: DeserializeOwned,
+        Policy: DeserializeOwned,
+        Setup: DeserializeOwned,
+        PreparePolicy: FnMut(&str, Policy) -> io::Result<FleetPolicy>,
+        Backend: FleetControl + Send + 'static,
+    {
         let Self {
             launch,
             fleet_handback,
         } = self;
+        let can_settle_cancel = fleet_handback.is_some() || cancel_reset.is_some();
         run_device(
             launch,
             validate_endpoints,
             |input, control, dispatch, body_observations| {
-                let (fleet, joints) = prepare_fleet(input, control.stop_confirmation())?;
+                let stop = control.stop_confirmation();
+                if stop.cancel_settlement_max_wait.is_some() && !can_settle_cancel {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "explicit Cancel settlement requires Fleet handback",
+                    ));
+                }
+                let (fleet, joints) = prepare_fleet(input, stop)?;
                 Ok((
                     fleet,
                     control.qualify_fleet(joints, classify_policy, dispatch, body_observations)?,
@@ -307,7 +349,14 @@ impl<'a> RuntimeHost<'a> {
                     check_startup(startup)?;
                     open_fleet(fleet, startup)
                 };
-                Core::open_managed_fleet(binding, ledger, open, fleet_handback, body_observations)
+                Core::open_managed_fleet_with_cancel_reset(
+                    binding,
+                    ledger,
+                    open,
+                    fleet_handback,
+                    cancel_reset,
+                    body_observations,
+                )
             },
         )
     }

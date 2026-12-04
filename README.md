@@ -141,33 +141,75 @@ it with the control service stopped, using
 
 ## Linux simulation provider
 
-Use a clean Git checkout on x86-64 Linux, the pinned Rust toolchain, CPython 3.12
-with its shared library, and GNU binutils. Set `CPYTHON` to the interpreter,
+Use a clean Git checkout on x86-64 Linux with the Robot Control GitHub
+repository configured as `origin`. Install the Rust toolchain pinned in
+`rust-toolchain.toml`, a C compiler, GNU binutils, and CPython 3.12 with pip
+and `libpython3.12.so.1.0`. Set `CPYTHON` to the absolute interpreter path,
 `CARGO_TARGET` to a new build directory and `OUTPUT` to an unused path.
 
 Set `CONTROL_SDK` to the matching
 [SDK archive in Onboard](https://github.com/mimicverse/onboard/blob/39e61e0efb814f0ff6892fb0d8542b79bb639abd/build/inputs/onboard-robot-control-sdk-0.1.0.crate)
 (SHA-256 `134a381dcdc34453bda122c1f79b780609408996dcc96c23e6a9216237b94ac3`).
-Set `WHEELHOUSE` to the directory containing the three wheels in the
-[Python lock](simulation/mujoco/requirements-linux-x86_64-cp312.txt). The
-matching Linux distribution supplies the Actuator Model 1.3.1 wheel. MuJoCo
-Core and NumPy are also available from PyPI. To populate the Cargo cache
-before the offline build, run the first two commands with registry access.
+For a standalone source rebuild, you can also create a matching SDK archive
+with `cargo package --locked -p onboard-robot-control-sdk` after preparing the
+inputs. Run that command with registry access and set `CONTROL_SDK` to the
+resulting `target/package/onboard-robot-control-sdk-0.1.0.crate`. Use the exact
+SDK archive selected by the release when rebuilding an existing release lock.
+
+Set `WHEELHOUSE` to a directory containing the three wheels in the
+[Python lock](simulation/mujoco/requirements-linux-x86_64-cp312.txt). Download
+MuJoCo Core and NumPy from PyPI using their locked hashes:
+
+```sh
+mkdir -p "$WHEELHOUSE"
+WHEEL_REQUIREMENTS=$(mktemp)
+sed '/^actuator-model==/d' simulation/mujoco/requirements-linux-x86_64-cp312.txt > "$WHEEL_REQUIREMENTS"
+"$CPYTHON" -m pip --isolated download --index-url https://pypi.org/simple \
+  --only-binary=:all: --require-hashes -r "$WHEEL_REQUIREMENTS" -d "$WHEELHOUSE"
+```
+
+Obtain the locked Actuator Model 1.4.0 wheel or `actuator_model-1.4.0.tar.gz`
+from the matching distribution's build inputs. To rebuild the wheel, set
+`ACTUATOR_SDIST` to that archive and verify its SHA-256
+`b52366389f2a510b65af2b54cf62311b3710c6fd488c8d68e466832e44668058`.
+
+```sh
+ACTUATOR_BUILD_DIR=$(mktemp -d)
+"$CPYTHON" -m venv "$ACTUATOR_BUILD_DIR"
+"$ACTUATOR_BUILD_DIR/bin/python" -m pip --isolated install \
+  --index-url https://pypi.org/simple setuptools==84.2.1
+TZ=UTC SOURCE_DATE_EPOCH=1796366605 "$ACTUATOR_BUILD_DIR/bin/python" -m pip --isolated wheel \
+  --no-index --no-build-isolation --no-deps -w "$WHEELHOUSE" "$ACTUATOR_SDIST"
+```
+
+The supplier verifies all three wheel hashes. On a first build, run
+`ci/prepare.sh --all` to check and unpack the SDK inputs tracked in Git, then
+run `cargo fetch` with registry access. The supplier build itself uses the
+prepared Cargo cache and wheelhouse offline.
 
 ```sh
 ci/prepare.sh --all
-cargo fetch --locked --manifest-path simulation/control/Cargo.toml
+cargo fetch --locked --target x86_64-unknown-linux-gnu --manifest-path simulation/control/Cargo.toml
 python3 ci/build_simulation.py --python "$CPYTHON" --control-sdk "$CONTROL_SDK" \
   --wheelhouse "$WHEELHOUSE" --target-dir "$CARGO_TARGET" --destination "$OUTPUT"
 (cd "$OUTPUT" && sha256sum --check SHA256SUMS)
 ```
 
 The output carries `bin/onboard-simulation-control`, its adjacent `build.json`,
-the Plant under `simulation/mujoco/`, the locked wheels, and the existing
-Onboard material and schema 2 build records. The service keeps `check-world`,
+four directly importable CPython 3.12 Plant modules under
+`simulation/mujoco/`, the locked wheels, and the Onboard material and schema 2
+build records. The records use the repository, commit and tree from the
+checkout and include the bytecode magic and runtime file hashes. The service
+keeps `check-world`,
 `check-policy`, `describe-policy`, `check-motion-evidence`, and the
 Runtime host commands. Onboard supplies installed scenes, policies, service
 profiles, and the CPython library at launch.
+
+The embedded interpreter uses the CPython standard library and the explicit
+`PYTHONPATH` set by the launcher. It skips automatic system and user
+`site-packages` discovery. To invoke Native directly from a source checkout,
+include the checkout root and the locked development environment's package
+directory in `PYTHONPATH`.
 
 ## Reproduce the first software slice
 

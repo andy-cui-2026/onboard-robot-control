@@ -14,12 +14,26 @@ use std::{
 pub struct FleetStopConfirmation {
     pub minimum_duration: Duration,
     pub max_sample_gap: Duration,
+    /// Absolute window measured once at acceptance of an explicit Cancel retry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancel_settlement_max_wait: Option<Duration>,
 }
 
 impl FleetStopConfirmation {
     pub fn validate(self, protection_budget: Duration, sample_span: Duration) -> io::Result<()> {
+        self.validate_window(protection_budget, sample_span)?;
+        if self.cancel_settlement_max_wait.is_some_and(|wait| {
+            Instant::now().checked_add(wait).is_none()
+                || self.validate_window(wait, sample_span).is_err()
+        }) {
+            return Err(invalid("invalid explicit Cancel settlement window"));
+        }
+        Ok(())
+    }
+
+    fn validate_window(self, budget: Duration, sample_span: Duration) -> io::Result<()> {
         if self.minimum_duration.is_zero()
-            || self.minimum_duration >= protection_budget
+            || self.minimum_duration >= budget
             || self.max_sample_gap.is_zero()
             || sample_span.is_zero()
         {
@@ -30,7 +44,7 @@ impl FleetStopConfirmation {
         let required_intervals = self.minimum_duration.as_nanos().div_ceil(gap);
         // Reads start at least one sample span apart. Each follow-up must
         // leave strictly more than one sample span before the deadline.
-        let max_samples = (protection_budget.as_nanos() - 1) / span;
+        let max_samples = (budget.as_nanos() - 1) / span;
         let mut max_intervals = max_samples.saturating_sub(1);
         // The first sample precedes the second read. Across k intervals,
         // the elapsed host time is at least (k - 1) * span and at most k * gap.
@@ -124,7 +138,25 @@ mod tests {
         FleetStopConfirmation {
             minimum_duration: Duration::from_millis(10),
             max_sample_gap: Duration::from_millis(8),
+            cancel_settlement_max_wait: None,
         }
+    }
+
+    #[test]
+    fn cancel_settlement_budget_must_fit_the_same_stop_read_cadence() {
+        let mut limits = FleetStopConfirmation {
+            minimum_duration: Duration::from_millis(3),
+            max_sample_gap: Duration::from_millis(90),
+            cancel_settlement_max_wait: Some(Duration::from_millis(4)),
+        };
+        let protection = Duration::from_millis(200);
+        let span = Duration::from_millis(5);
+        assert_eq!(
+            limits.validate(protection, span).unwrap_err().to_string(),
+            "invalid explicit Cancel settlement window"
+        );
+        limits.cancel_settlement_max_wait = Some(Duration::from_millis(750));
+        limits.validate(protection, span).unwrap();
     }
 
     #[test]
