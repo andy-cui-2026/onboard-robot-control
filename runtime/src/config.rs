@@ -14,12 +14,12 @@ use std::{
     num::{NonZeroU32, NonZeroUsize},
     os::unix::{fs::MetadataExt, net::SocketAddr},
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Config<Input, Mode, Device> {
+pub struct Config<Input, Control> {
     pub version: u16,
     pub sockets: Sockets,
     pub runtime_directory: PathBuf,
@@ -31,7 +31,7 @@ pub struct Config<Input, Mode, Device> {
     pub shutdown_check_period: Duration,
     pub max_connections_per_endpoint: NonZeroUsize,
     pub hardware: Input,
-    pub control: Control<Mode, Device>,
+    pub control: Control,
 }
 
 #[derive(Deserialize)]
@@ -53,14 +53,23 @@ pub struct Observation {
     pub receipts: bool,
     #[serde(default)]
     pub body_feedback: bool,
+    #[serde(default)]
+    pub(super) standby_feedback: Option<StandbySampling>,
     pub capacity: NonZeroUsize,
     pub check_period: Duration,
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct StandbySampling {
+    pub period: Duration,
+    pub read_budget: Duration,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Control<Mode, Device> {
-    identity: String,
+    pub(super) identity: String,
     valid_for: Duration,
     reclaim_after: Duration,
     sources: Vec<SourceInput>,
@@ -69,6 +78,89 @@ pub struct Control<Mode, Device> {
     pub observation_readers: usize,
     max_grant: Duration,
     protection_budget: Duration,
+}
+
+pub(super) trait HostControl {
+    fn observation_readers(&self) -> usize;
+
+    fn observation_only(&self) -> bool {
+        false
+    }
+}
+
+impl<Mode, Device> HostControl for Control<Mode, Device> {
+    fn observation_readers(&self) -> usize {
+        self.observation_readers
+    }
+}
+
+pub(super) enum FleetHostControl<Policy, Setup> {
+    Motion(Control<FleetModeInput<Policy>, FleetDevice<Setup>>),
+    Observation(ObserverControl),
+}
+
+impl<'de, Policy: DeserializeOwned, Setup: DeserializeOwned> Deserialize<'de>
+    for FleetHostControl<Policy, Setup>
+{
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Authority {
+            observation_only: Option<bool>,
+        }
+
+        let value = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
+        let authority: Authority =
+            serde_json::from_str(value.get()).map_err(serde::de::Error::custom)?;
+        if authority.observation_only.is_some() {
+            serde_json::from_str(value.get()).map(Self::Observation)
+        } else {
+            serde_json::from_str(value.get()).map(Self::Motion)
+        }
+        .map_err(serde::de::Error::custom)
+    }
+}
+
+impl<Policy, Setup> HostControl for FleetHostControl<Policy, Setup> {
+    fn observation_readers(&self) -> usize {
+        match self {
+            Self::Motion(control) => control.observation_readers,
+            Self::Observation(control) => control.observation_readers.get(),
+        }
+    }
+
+    fn observation_only(&self) -> bool {
+        matches!(self, Self::Observation(_))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ObserverControl {
+    observation_only: bool,
+    pub(super) identity: String,
+    pub(super) observation_readers: NonZeroUsize,
+    pub(super) max_feedback_age: Duration,
+    pub(super) max_sample_span: Duration,
+}
+
+impl ObserverControl {
+    pub(super) fn timing(
+        &self,
+        sampling: StandbySampling,
+    ) -> io::Result<crate::FleetStandbyTiming> {
+        if !self.observation_only
+            || self.identity.trim().is_empty()
+            || self.max_feedback_age.is_zero()
+            || self.max_sample_span.is_zero()
+            || Instant::now().checked_add(self.max_feedback_age).is_none()
+        {
+            return Err(invalid("invalid observation-only Fleet binding"));
+        }
+        Ok(crate::FleetStandbyTiming {
+            read_budget: sampling.read_budget.min(self.max_feedback_age),
+            max_sample_span: self.max_sample_span,
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -183,12 +275,33 @@ fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }
 
-impl<Input, Mode, Device> Config<Input, Mode, Device> {
+impl<Input, C: HostControl> Config<Input, C> {
+    pub(super) fn standby_sampling(&self) -> io::Result<Option<StandbySampling>> {
+        let mut schedules = self
+            .sockets
+            .observations
+            .iter()
+            .filter_map(|permit| permit.standby_feedback);
+        let Some(schedule) = schedules.next() else {
+            return Ok(None);
+        };
+        if schedule.period.is_zero()
+            || schedule.read_budget.is_zero()
+            || Instant::now().checked_add(schedule.period).is_none()
+            || Instant::now().checked_add(schedule.read_budget).is_none()
+            || schedules.any(|other| other != schedule)
+        {
+            return Err(invalid(
+                "standby observers require one positive Fleet sampling schedule",
+            ));
+        }
+        Ok(Some(schedule))
+    }
+
     pub(super) fn decode(bytes: &[u8]) -> io::Result<Self>
     where
         Input: DeserializeOwned,
-        Mode: DeserializeOwned,
-        Device: DeserializeOwned,
+        C: DeserializeOwned,
     {
         let config: Self = serde_json::from_slice(bytes)?;
         if config.version != 2 {
@@ -197,7 +310,7 @@ impl<Input, Mode, Device> Config<Input, Mode, Device> {
         Ok(config)
     }
 
-    pub(super) fn validate_profile(&self) -> io::Result<()> {
+    pub(super) fn validate_profile(&self) -> io::Result<BTreeSet<PathBuf>> {
         let sockets = &self.sockets;
         if [
             self.startup_budget,
@@ -206,7 +319,7 @@ impl<Input, Mode, Device> Config<Input, Mode, Device> {
         ]
         .iter()
         .any(Duration::is_zero)
-            || (self.control.observation_readers == 0) != sockets.observations.is_empty()
+            || (self.control.observation_readers() == 0) != sockets.observations.is_empty()
         {
             return Err(invalid(
                 "invalid runtime budgets or observation configuration",
@@ -227,7 +340,7 @@ impl<Input, Mode, Device> Config<Input, Mode, Device> {
                 return Err(invalid("provider directories and files must be absolute"));
             }
             provider_filename(path)?;
-            if !configured.insert(path) {
+            if !configured.insert(path.clone()) {
                 return Err(invalid("runtime endpoint paths must be distinct"));
             }
         }
@@ -235,12 +348,27 @@ impl<Input, Mode, Device> Config<Input, Mode, Device> {
             SocketAddr::from_pathname(path)?;
         }
         if sockets.observations.iter().any(|permit| {
-            (!permit.feedback && !permit.receipts && !permit.body_feedback)
+            (!permit.feedback
+                && !permit.receipts
+                && !permit.body_feedback
+                && permit.standby_feedback.is_none())
                 || permit.check_period.is_zero()
         }) {
             return Err(invalid("invalid observation permission"));
         }
-        Ok(())
+        if self.control.observation_only()
+            && sockets.observations.iter().any(|permit| {
+                permit.feedback
+                    || permit.receipts
+                    || permit.body_feedback
+                    || permit.standby_feedback.is_none()
+            })
+        {
+            return Err(invalid(
+                "observation-only Fleet requires passive joint permissions",
+            ));
+        }
+        Ok(configured)
     }
 
     pub(super) fn validate_host_paths(
@@ -372,7 +500,7 @@ fn check_ledger(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-impl<Input, Policy, Setup> Config<Input, FleetModeInput<Policy>, FleetDevice<Setup>> {
+impl<Input, Policy, Setup> Config<Input, Control<FleetModeInput<Policy>, FleetDevice<Setup>>> {
     pub(super) fn fleet_policy(
         self,
         mode: &str,
@@ -483,8 +611,62 @@ pub(super) struct FleetConfig<Policy, Setup> {
 }
 
 impl<Policy, Setup> Control<FleetModeInput<Policy>, FleetDevice<Setup>> {
+    pub(super) fn standby_timing(&self, sampling: StandbySampling) -> crate::FleetStandbyTiming {
+        crate::FleetStandbyTiming {
+            read_budget: sampling.read_budget.min(self.device.max_feedback_age),
+            max_sample_span: self.device.max_sample_span,
+        }
+    }
+
+    pub(super) fn qualify_tracking(
+        &self,
+        selection: Option<&str>,
+        mut qualify: impl FnMut(&str, &Policy, crate::FleetTrackingTiming<'_>) -> io::Result<()>,
+    ) -> io::Result<()> {
+        for mode in &self.modes {
+            let Some(tracking) = mode.tracking.as_ref() else {
+                continue;
+            };
+            if selection.is_some_and(|name| name != mode.name) {
+                continue;
+            }
+            let resources = match &mode.scope {
+                Scope::Fleet => None,
+                Scope::Joints { resources } => Some(resources.as_slice()),
+                _ => continue,
+            };
+            qualify(
+                &mode.name,
+                &tracking.policy,
+                crate::FleetTrackingTiming {
+                    resources,
+                    cycle_budget: tracking.cycle_budget,
+                    adoption_margin: self.device.adoption_margin,
+                    max_feedback_age: self.device.max_feedback_age,
+                    max_sample_span: self.device.max_sample_span,
+                },
+            )?;
+        }
+        Ok(())
+    }
+
     pub(super) fn stop_confirmation(&self) -> FleetStopConfirmation {
         self.device.stop_confirmation
+    }
+
+    pub(super) fn tracking_policies(&self) -> Vec<FleetTrackingPolicy<&Policy>> {
+        self.modes
+            .iter()
+            .filter_map(|mode| {
+                let tracking = mode.tracking.as_ref()?;
+                Some(FleetTrackingPolicy {
+                    name: mode.name.clone(),
+                    period: tracking.period,
+                    slots: tracking.slots,
+                    policy: &tracking.policy,
+                })
+            })
+            .collect()
     }
 
     pub(super) fn qualify_fleet(

@@ -4,6 +4,7 @@
 //! Feetech HD1910, model 10, firmware 3.46, little-endian.
 mod control;
 mod fleet;
+pub use control::SingleAxisSettings;
 pub use fleet::{Fleet, FleetConfig, Revocation};
 use onboard_hardware_sdk::joint::{self, Fault, FaultKind, Joint};
 use onboard_hardware_sdk::{HardwareBackend, Transmission};
@@ -13,7 +14,7 @@ use std::sync::Arc;
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::{self, Write},
-    ops::Range,
+    ops::{Range, RangeInclusive},
     path::PathBuf,
     time::{Duration, Instant},
 };
@@ -26,11 +27,65 @@ pub struct Calibration {
     pub max_rad: f64,
 }
 
+impl Calibration {
+    /// Domain of a single-turn observation decoder, independent of motion limits.
+    pub fn from_single_turn_encoder(raw_zero: u16, direction: i8) -> Self {
+        let encoder = Encoder {
+            raw_zero,
+            direction,
+        };
+        let first = radians(&encoder, 0);
+        let last = radians(&encoder, 4095);
+        Self {
+            raw_zero,
+            direction,
+            min_rad: first.min(last),
+            max_rad: first.max(last),
+        }
+    }
+
+    /// Qualify the declared command range without assuming any EEPROM limits.
+    fn validate_control_limits(&self, [minimum, maximum]: [f64; 2]) -> io::Result<()> {
+        let calibrated = self.min_rad..=self.max_rad;
+        if minimum > maximum || !calibrated.contains(&minimum) || !calibrated.contains(&maximum) {
+            return Err(invalid(
+                "control_limits_rad is not contained in calibrated_limits_rad",
+            ));
+        }
+
+        let encoder = Encoder::from(self);
+        let raw_limits = 0..=4095;
+        let control = minimum..=maximum;
+        for (boundary, rad) in [("lower", minimum), ("upper", maximum)] {
+            let Some(raw) = encoder.position_counts(calibrated.clone(), raw_limits.clone(), rad)
+            else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "control_limits_rad {boundary} endpoint encodes outside calibrated_limits_rad or the single-turn count range"
+                    ),
+                ));
+            };
+            if encoder
+                .controlled_counts(raw, &raw_limits, &control)
+                .is_none()
+            {
+                return Err(invalid(
+                    "control_limits_rad contains no single-turn encoder count",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Motor {
     pub id: u8,
     pub joint: String,
     pub calibration: Option<Calibration>,
+    /// The managed command and feedback range, in calibrated joint coordinates.
+    pub control_limits_rad: Option<[f64; 2]>,
     /// Required on a writable bus and absent on a read-only bus.
     pub write_limits: Option<MotorLimits>,
 }
@@ -93,12 +148,62 @@ pub struct Identity {
 struct MotorBinding {
     identity: Result<Identity, Fault>,
     encoder: Option<Encoder>,
+    control_limits_rad: Option<[f64; 2]>,
     write_limits: Option<MotorLimits>,
 }
 
 struct Encoder {
     raw_zero: u16,
     direction: i8,
+}
+
+impl From<&Calibration> for Encoder {
+    fn from(calibration: &Calibration) -> Self {
+        Self {
+            raw_zero: calibration.raw_zero,
+            direction: calibration.direction,
+        }
+    }
+}
+
+impl Encoder {
+    fn controlled_counts(
+        &self,
+        raw: u16,
+        raw_limits: &RangeInclusive<u16>,
+        control: &RangeInclusive<f64>,
+    ) -> Option<u16> {
+        let measured = radians(self, i32::from(raw));
+        let step = if measured < *control.start() {
+            self.direction
+        } else if measured > *control.end() {
+            -self.direction
+        } else {
+            return Some(raw);
+        };
+        // Only the next count inward can be the closest allowed count.
+        let inward = raw.checked_add_signed(i16::from(step))?;
+        (raw_limits.contains(&inward) && control.contains(&radians(self, i32::from(inward))))
+            .then_some(inward)
+    }
+
+    fn position_counts(
+        &self,
+        calibrated: RangeInclusive<f64>,
+        raw_limits: RangeInclusive<u16>,
+        rad: f64,
+    ) -> Option<u16> {
+        let raw = (f64::from(self.raw_zero)
+            + f64::from(self.direction) * rad * 4096.0 / std::f64::consts::TAU)
+            .round();
+        if !calibrated.contains(&rad)
+            || !(f64::from(*raw_limits.start())..=f64::from(*raw_limits.end())).contains(&raw)
+            || !calibrated.contains(&radians(self, raw as i32))
+        {
+            return None;
+        }
+        Some(raw as u16)
+    }
 }
 
 pub struct BusBinding {
@@ -126,6 +231,7 @@ impl BusBinding {
 }
 
 const TORQUE_REGISTER: u8 = 40;
+const TORQUE_WIDTH: usize = 1;
 const GOAL_REGISTER: u8 = 42;
 const FEEDBACK_REGISTER: u8 = 56;
 const FEEDBACK_WIDTH: usize = 15;
@@ -137,6 +243,86 @@ fn sync_write_capacity(width: usize) -> usize {
 
 fn wire_duration(baud: u32, bytes: usize) -> Duration {
     Duration::from_nanos((bytes as u64 * 10_000_000_000).div_ceil(u64::from(baud)))
+}
+
+fn group_read_wire_time(baud: u32, members: usize, width: usize) -> Duration {
+    // The single member path uses an addressed read without an ID list.
+    let request = 8 + if members > 1 { members } else { 0 };
+    wire_duration(baud, request + members * (6 + width))
+}
+
+/// Optimistic bounds for one bus in an audited position cycle. Groups are serial on a bus.
+#[derive(Default)]
+pub struct AuditedReadTiming {
+    pub wire: Duration,
+    pub sampling: Duration,
+    /// Verification reserve for a command changing targets in every included group.
+    pub write_replies: Duration,
+}
+
+impl AuditedReadTiming {
+    pub fn include_group(&mut self, baud: u32, members: usize, reply_bound: Duration) {
+        debug_assert!(baud > 0 && members > 0);
+        self.write_replies = self.write_replies.saturating_add(reply_bound);
+        reserve_group_reads(
+            &mut self.wire,
+            &mut self.sampling,
+            baud,
+            members,
+            reply_bound,
+            [
+                control::MODE_SETTINGS_WIDTH,
+                FEEDBACK_WIDTH,
+                control::MAX_FLEET_READ_WIDTH,
+            ],
+        );
+    }
+}
+
+fn reserve_group_reads<const N: usize>(
+    wire: &mut Duration,
+    sampling: &mut Duration,
+    baud: u32,
+    members: usize,
+    reply_bound: Duration,
+    widths: [usize; N],
+) {
+    for width in widths {
+        if members > 1 {
+            // A group read must reserve its window to send. A successful reply may end early.
+            *sampling = (*sampling).max(wire.saturating_add(reply_bound));
+        }
+        *wire = wire.saturating_add(group_read_wire_time(baud, members, width));
+    }
+    *sampling = (*sampling).max(*wire);
+}
+
+#[cfg(test)]
+mod timing_tests {
+    use super::*;
+
+    #[test]
+    fn audited_group_cost_reserves_a_reply_window_after_the_prior_wire_time() {
+        let mut timing = AuditedReadTiming::default();
+        timing.include_group(1_000_000, 12, Duration::from_millis(12));
+        assert_eq!(timing.wire, Duration::from_millis(9));
+        assert_eq!(timing.sampling, Duration::from_micros(17_800));
+        assert_eq!(timing.write_replies, Duration::from_millis(12));
+
+        timing.include_group(1_000_000, 5, Duration::from_millis(3));
+        assert_eq!(timing.wire, Duration::from_micros(12_890));
+        assert_eq!(timing.sampling, Duration::from_micros(17_800));
+        assert_eq!(timing.write_replies, Duration::from_millis(15));
+    }
+
+    #[test]
+    fn unicast_uses_its_smaller_request_and_can_clip_the_last_reply_window() {
+        let mut timing = AuditedReadTiming::default();
+        timing.include_group(1_000_000, 1, Duration::from_millis(12));
+        assert_eq!(timing.wire, Duration::from_micros(940));
+        assert_eq!(timing.sampling, timing.wire);
+        assert_eq!(timing.write_replies, Duration::from_millis(12));
+    }
 }
 
 type Registers<const N: usize> = ([u8; N], u8, Instant);
@@ -307,13 +493,12 @@ fn validate_buses(buses: &[BusConfig]) -> io::Result<()> {
             }
             let members = group.motors.len();
             motor_count += members;
-            let request = 8 + if members > 1 { members } else { 0 };
-            let reply = 6 + if writable {
+            let width = if writable {
                 control::MAX_FLEET_READ_WIDTH
             } else {
                 FEEDBACK_WIDTH
             };
-            let wire_floor = wire_duration(bus.baud, request + members * reply);
+            let wire_floor = group_read_wire_time(bus.baud, members, width);
             if group.reply_bound < wire_floor {
                 return Err(bad(format!(
                     "HD1910 {group_path}.reply_bound {:?} is below the 8N1 wire minimum {wire_floor:?} for the feedback block",
@@ -345,6 +530,16 @@ fn validate_buses(buses: &[BusConfig]) -> io::Result<()> {
                     return Err(bad(format!(
                         "HD1910 {path}.calibration is required on a writable bus"
                     )));
+                }
+                if let Some(limits) = motor.control_limits_rad {
+                    let calibration = motor.calibration.as_ref().ok_or_else(|| {
+                        bad(format!(
+                            "HD1910 {path}.control_limits_rad requires calibration"
+                        ))
+                    })?;
+                    calibration
+                        .validate_control_limits(limits)
+                        .map_err(|error| bad(format!("HD1910 joint {}: {error}", motor.joint)))?;
                 }
                 match (writable, &motor.write_limits) {
                     (true, None) => {
@@ -463,10 +658,7 @@ impl Hd1910 {
                 let identity = bus.identify(motor.id, deadline);
                 let position_limits_rad =
                     motor.calibration.as_ref().map(|c| [c.min_rad, c.max_rad]);
-                let encoder = motor.calibration.map(|c| Encoder {
-                    raw_zero: c.raw_zero,
-                    direction: c.direction,
-                });
+                let encoder = motor.calibration.as_ref().map(Encoder::from);
                 Arc::make_mut(&mut bus.binding.joint_binding)
                     .joints
                     .push(Joint {
@@ -478,6 +670,7 @@ impl Hd1910 {
                 bus.binding.motors.push(MotorBinding {
                     identity,
                     encoder,
+                    control_limits_rad: motor.control_limits_rad,
                     write_limits: motor.write_limits,
                 });
             }
@@ -1053,7 +1246,8 @@ impl Hd1910 {
                 })));
                 continue;
             }
-            let torque = self.group_registers::<1>(&ids, TORQUE_REGISTER, bound, deadline);
+            let torque =
+                self.group_registers::<TORQUE_WIDTH>(&ids, TORQUE_REGISTER, bound, deadline);
             samples.extend(
                 self.read_group_feedback(range, &ids, torque, bound, deadline)
                     .map(|(id, result)| (id, result.map(&project))),

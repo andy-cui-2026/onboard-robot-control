@@ -21,7 +21,6 @@ MANIFEST = ROOT / "simulation/control/Cargo.toml"
 # A caller's Git environment can redirect Git away from the files being built.
 CHECKOUT_ENV = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
 SDK_REPOSITORY = "mimicverse/onboard-robot-control"
-SOURCE_REPOSITORIES = {SDK_REPOSITORY, f"{SDK_REPOSITORY}-internal"}
 ORIGIN_PREFIXES = ("https://github.com/", "ssh://git@github.com/", "git@github.com:")
 ROLE = "onboard-simulation-control"
 TARGET = "x86_64-unknown-linux-gnu"
@@ -58,7 +57,7 @@ def checkout():
         (origin.removeprefix(prefix).removesuffix(".git")
          for prefix in ORIGIN_PREFIXES if origin.startswith(prefix)), "",
     )
-    if repository not in SOURCE_REPOSITORIES:
+    if repository != SDK_REPOSITORY:
         raise ValueError("Simulation Control origin must be a recognized Robot Control GitHub repository")
     commit, tree = git("rev-parse", "HEAD", "HEAD^{tree}").splitlines()
     return {"repository": repository, "source_commit": commit, "source_tree": tree}
@@ -76,6 +75,10 @@ def sdk_pin(archive, workspace=False):
     with tarfile.open(archive) as package:
         prefix = archive.stem
         manifest = tomllib.loads(package.extractfile(f"{prefix}/Cargo.toml").read().decode())["package"]
+        if manifest["name"] == "onboard-hardware-sdk" and not workspace:
+            if archive.name != f'{manifest["name"]}-{manifest["version"]}.crate':
+                raise ValueError("Hardware SDK filename differs from its manifest")
+            return manifest["name"], {"version": manifest["version"], "sha256": digest(archive)}
         vcs = json.load(package.extractfile(f"{prefix}/.cargo_vcs_info.json"))
         if vcs["git"].get("dirty"):
             raise ValueError(f"SDK was built from a dirty checkout: {archive}")

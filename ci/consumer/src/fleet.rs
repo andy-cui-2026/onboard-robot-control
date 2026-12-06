@@ -26,6 +26,7 @@ pub(crate) fn fixture_bus_config(endpoint: PathBuf, joints: &[(u8, String)]) -> 
                         min_rad: -1.0,
                         max_rad: 1.0,
                     }),
+                    control_limits_rad: None,
                     write_limits: Some(MotorLimits {
                         max_current_counts: 350,
                         max_speed_counts: 100,

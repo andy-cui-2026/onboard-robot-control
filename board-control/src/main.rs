@@ -9,7 +9,8 @@ use fleet::Hd1910Profile;
 use onboard_board_control::hd1910::Fleet;
 use onboard_robot_control_assembly as locomotion;
 use onboard_robot_control_runtime::{
-    FleetPolicySelection, FleetStopRead, FleetTrackingPolicy, ReferenceKind, read_host_stop,
+    FleetPolicySelection, FleetPreparation, FleetStopRead, FleetTrackingPolicy,
+    FleetTrackingTiming, ReferenceKind, RuntimeHost, read_host_stop,
 };
 use onboard_robot_control_sdk::{Client, Outcome, Request};
 use serde::{Deserialize, Serialize};
@@ -20,6 +21,19 @@ use std::{borrow::Borrow, cell::RefCell, env, ffi::OsString, fs, io, path::Path}
 enum PolicyProfile {
     Teaching { teaching: teaching::TeachingProfile },
     Locomotion(Box<locomotion::LocomotionProfile>),
+}
+
+fn qualify_timing(
+    fleet: &Hd1910Profile,
+    name: &str,
+    policy: &PolicyProfile,
+    timing: FleetTrackingTiming<'_>,
+) -> io::Result<()> {
+    qualify_board_policy(policy)?;
+    match policy {
+        PolicyProfile::Locomotion(policy) => fleet.qualify_locomotion_timing(name, policy, timing),
+        PolicyProfile::Teaching { .. } => Ok(()),
+    }
 }
 
 fn locomotion_mode<'a, P: Borrow<PolicyProfile>>(
@@ -87,7 +101,25 @@ fn query_mode(args: &[OsString]) -> io::Result<()> {
     .map_err(io::Error::other)
 }
 
+fn qualify_board_policy(policy: &PolicyProfile) -> io::Result<()> {
+    if let PolicyProfile::Locomotion(policy) = policy
+        && policy.receiver_handoff_mode().is_some()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Receiver handoff requires simulation mode actuation",
+        ));
+    }
+    Ok(())
+}
+
 fn policy_probe(config: &Path, target: &str, check: bool) -> io::Result<()> {
+    let bytes = fs::read(config)?;
+    let selected: FleetPolicySelection<_, _, locomotion::Setup<attitude::Source>> = if check {
+        onboard_robot_control_runtime::qualified_fleet_policy(&bytes, target, qualify_timing)?
+    } else {
+        onboard_robot_control_runtime::fleet_policy(&bytes, target)?
+    };
     let FleetPolicySelection {
         binding,
         mode_index,
@@ -99,11 +131,11 @@ fn policy_probe(config: &Path, target: &str, check: bool) -> io::Result<()> {
         period,
         policy_setup,
         protection,
-    } = onboard_robot_control_runtime::fleet_policy::<
-        Hd1910Profile,
-        PolicyProfile,
-        locomotion::Setup<attitude::Source>,
-    >(&fs::read(config)?, target)?;
+    } = selected;
+    qualify_board_policy(&policy)?;
+    for peer in &peers {
+        qualify_board_policy(&peer.policy)?;
+    }
     let PolicyProfile::Locomotion(policy) = policy else {
         return Err(io::Error::other(
             "the selected mode has no locomotion policy",
@@ -114,9 +146,9 @@ fn policy_probe(config: &Path, target: &str, check: bool) -> io::Result<()> {
         policy.describe(&setup, &binding, target, &control_socket, mode_index);
         return Ok(());
     }
-    let receipt_capacity = fleet.receipt_capacity();
+    let receipt_capacity = fleet.receipt_capacity()?;
     let hardware = serde_json::to_value(&fleet).map_err(io::Error::other)?;
-    let (_, joints) = fleet.prepare()?;
+    let (_, joints) = fleet.prepare(false)?;
     let peers = peers.iter().filter_map(locomotion_mode).collect::<Vec<_>>();
     let policy = locomotion::LocomotionMode {
         name: target,
@@ -162,10 +194,24 @@ fn main() -> io::Result<()> {
         return policy_probe(Path::new(config), mode, action == "check-policy");
     }
     let fleet_layout = RefCell::new(Vec::new());
-    onboard_robot_control_runtime::run(
+    RuntimeHost::command_line().run_qualified_fleet(
         Hd1910Profile::validate_endpoints,
-        |profile: Hd1910Profile, _| {
-            let (fleet, joints) = profile.prepare()?;
+        qualify_timing,
+        |profile: Hd1910Profile, preparation| {
+            let (fleet, joints) = match preparation {
+                FleetPreparation::Motion(standby) => {
+                    let (fleet, joints) = profile.prepare(false)?;
+                    if let Some(timing) = standby {
+                        fleet.qualify_standby_read(timing.read_budget, timing.max_sample_span)?;
+                    }
+                    (fleet, joints)
+                }
+                FleetPreparation::ObservationOnly(timing) => {
+                    let (fleet, joints) = profile.prepare(true)?;
+                    fleet.qualify_standby_read(timing.read_budget, timing.max_sample_span)?;
+                    return Ok((fleet, joints));
+                }
+            };
             fleet_layout.replace(joints.clone());
             Ok((fleet, joints))
         },

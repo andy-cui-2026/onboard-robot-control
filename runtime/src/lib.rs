@@ -5,17 +5,23 @@ mod config;
 mod endpoint;
 mod fleet_policy;
 
-use config::{Config, FleetDevice, FleetModeInput, SkillDispatch};
+use config::{
+    Config, Control, FleetDevice, FleetHostControl, FleetModeInput, HostControl, SkillDispatch,
+    StandbySampling,
+};
 use endpoint::{Endpoint, Listeners};
 pub use fleet_policy::{
     BodyFeedback, BodyObservationLimits, FleetPolicy, JointPositionCondition, LocomotionReference,
     MissingCandidate, PlaybackJoint, PolicyEvaluation, PrefixEvidence, WalkAcceleration,
 };
 use onboard_hardware_sdk::{gimbal, joint::FleetControl};
-use onboard_robot_control_core::{Core, GimbalDevice, ManagedHardware, ObservationPermit};
+use onboard_robot_control_core::{
+    Core, FleetObservationBinding, GimbalDevice, ManagedHardware, ObservationPermit,
+};
 pub use onboard_robot_control_core::{
-    FleetCancelReset, FleetHandbackNotice, FleetStopConfirmation, FleetStopRead, FleetStopTime,
-    GimbalBody, JointRange, ReferenceKind, read_host_stop,
+    FleetCancelReset, FleetDynamics, FleetHandbackNotice, FleetStopConfirmation, FleetStopRead,
+    FleetStopTime, GimbalBody, JointRange, ReferenceKind, ResetProgress, SimulationObservations,
+    read_host_stop,
 };
 use onboard_robot_control_sdk::{Client, ManagedState, Management};
 use serde::{Serialize, de::DeserializeOwned};
@@ -39,7 +45,10 @@ use std::{
         },
     },
     path::{Path, PathBuf},
-    sync::{Arc, Condvar, Mutex},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -67,6 +76,33 @@ pub struct FleetTrackingPolicy<Policy> {
     pub period: Duration,
     pub slots: NonZeroU32,
     pub policy: Policy,
+}
+
+/// Device-independent timing and scope of a configured tracking mode.
+pub struct FleetTrackingTiming<'a> {
+    /// None means the entire fleet. Otherwise only these resources may write.
+    pub resources: Option<&'a [String]>,
+    pub cycle_budget: Duration,
+    pub adoption_margin: Duration,
+    pub max_feedback_age: Duration,
+    pub max_sample_span: Duration,
+}
+
+/// Effective budget and maximum sample span of an opted-in standby Fleet read.
+pub struct FleetStandbyTiming {
+    pub read_budget: Duration,
+    pub max_sample_span: Duration,
+}
+
+/// Device preparation selected by the configured Fleet authority.
+pub enum FleetPreparation {
+    Motion(Option<FleetStandbyTiming>),
+    ObservationOnly(FleetStandbyTiming),
+}
+
+enum QualifiedFleet<Policy, Setup> {
+    Motion(Box<config::FleetConfig<Policy, Setup>>, bool),
+    Observation(FleetObservationBinding),
 }
 
 /// Portable timing and feedback conditions for the selected Fleet mode.
@@ -103,7 +139,28 @@ pub fn fleet_policy<Input: DeserializeOwned, Policy: DeserializeOwned, Setup: De
     profile: &[u8],
     mode: &str,
 ) -> io::Result<FleetPolicySelection<Input, Policy, Setup>> {
-    Config::<Input, FleetModeInput<Policy>, FleetDevice<Setup>>::decode(profile)?.fleet_policy(mode)
+    Config::<Input, Control<FleetModeInput<Policy>, FleetDevice<Setup>>>::decode(profile)?
+        .fleet_policy(mode)
+}
+
+/// Select a tracking policy after the assembly checks its device timing.
+pub fn qualified_fleet_policy<
+    Input: DeserializeOwned,
+    Policy: DeserializeOwned,
+    Setup: DeserializeOwned,
+>(
+    profile: &[u8],
+    mode: &str,
+    qualify: impl Fn(&Input, &str, &Policy, FleetTrackingTiming<'_>) -> io::Result<()>,
+) -> io::Result<FleetPolicySelection<Input, Policy, Setup>> {
+    let config =
+        Config::<Input, Control<FleetModeInput<Policy>, FleetDevice<Setup>>>::decode(profile)?;
+    config
+        .control
+        .qualify_tracking(Some(mode), |name, policy, timing| {
+            qualify(&config.hardware, name, policy, timing)
+        })?;
+    config.fleet_policy(mode)
 }
 
 /// Run the control service or its management client for the assembled fleet.
@@ -182,6 +239,7 @@ where
 pub struct RuntimeHost<'a> {
     launch: Launch<'a>,
     fleet_handback: Option<Arc<FleetHandbackNotice>>,
+    standby_feedback: bool,
 }
 
 /// A persistent shutdown notification shared by the bindings of one host.
@@ -236,6 +294,7 @@ impl<'a> RuntimeHost<'a> {
         Self {
             launch: Launch::CommandLine,
             fleet_handback: None,
+            standby_feedback: false,
         }
     }
 
@@ -253,6 +312,7 @@ impl<'a> RuntimeHost<'a> {
         Self {
             launch: Launch::Embedded { profile, shutdown },
             fleet_handback: None,
+            standby_feedback: false,
         }
     }
 
@@ -313,15 +373,191 @@ impl<'a> RuntimeHost<'a> {
         PreparePolicy: FnMut(&str, Policy) -> io::Result<FleetPolicy>,
         Backend: FleetControl + Send + 'static,
     {
+        self.run_fleet_with_mode_configuration(
+            validate_endpoints,
+            |input, _, stop, _| prepare_fleet(input, stop),
+            open_fleet,
+            classify_policy,
+            prepare_policies,
+            (cancel_reset, None),
+        )
+    }
+
+    /// Run a Fleet prepared from the configured binding and named tracking policies.
+    pub fn run_fleet_with_mode_configuration<
+        Input,
+        Prepared,
+        Backend,
+        Policy,
+        Setup,
+        PreparePolicy,
+    >(
+        self,
+        validate_endpoints: impl FnOnce(&Input, &BTreeSet<PathBuf>) -> io::Result<()>,
+        prepare_fleet: impl FnOnce(
+            Input,
+            &str,
+            FleetStopConfirmation,
+            &[FleetTrackingPolicy<&Policy>],
+        ) -> io::Result<(Prepared, Vec<(String, JointRange)>)>,
+        open_fleet: impl FnOnce(Prepared, Instant) -> io::Result<(Backend, FleetStopRead<Backend>)>,
+        classify_policy: impl Fn(&Policy) -> (ReferenceKind, bool),
+        prepare_policies: impl FnOnce(
+            Option<Setup>,
+            Instant,
+            &[FleetTrackingPolicy<&Policy>],
+        ) -> io::Result<PreparePolicy>,
+        hooks: (
+            Option<FleetCancelReset<Backend::Revocation>>,
+            Option<FleetDynamics<Backend>>,
+        ),
+    ) -> io::Result<()>
+    where
+        Input: DeserializeOwned,
+        Policy: DeserializeOwned,
+        Setup: DeserializeOwned,
+        PreparePolicy: FnMut(&str, Policy) -> io::Result<FleetPolicy>,
+        Backend: FleetControl + Send + 'static,
+    {
+        self.run_fleet_inner(
+            validate_endpoints,
+            |input, control, _, _| {
+                let control = control.expect("motion Fleet assembly");
+                prepare_fleet(
+                    input,
+                    &control.identity,
+                    control.stop_confirmation(),
+                    &control.tracking_policies(),
+                )
+            },
+            open_fleet,
+            classify_policy,
+            prepare_policies,
+            hooks,
+        )
+    }
+
+    /// Qualify tracking and optional standby sampling during configuration checking and startup.
+    pub fn run_qualified_fleet<Input, Prepared, Backend, Policy, Setup, PreparePolicy>(
+        mut self,
+        validate_endpoints: impl FnOnce(&Input, &BTreeSet<PathBuf>) -> io::Result<()>,
+        qualify: impl Fn(&Input, &str, &Policy, FleetTrackingTiming<'_>) -> io::Result<()>,
+        prepare_fleet: impl FnOnce(
+            Input,
+            FleetPreparation,
+        ) -> io::Result<(Prepared, Vec<(String, JointRange)>)>,
+        open_fleet: impl FnOnce(Prepared, Instant) -> io::Result<(Backend, FleetStopRead<Backend>)>,
+        classify_policy: impl Fn(&Policy) -> (ReferenceKind, bool),
+        prepare_policies: impl FnOnce(
+            Option<Setup>,
+            Instant,
+            &[FleetTrackingPolicy<&Policy>],
+        ) -> io::Result<PreparePolicy>,
+    ) -> io::Result<()>
+    where
+        Input: DeserializeOwned,
+        Policy: DeserializeOwned,
+        Setup: DeserializeOwned,
+        PreparePolicy: FnMut(&str, Policy) -> io::Result<FleetPolicy>,
+        Backend: FleetControl + Send + 'static,
+    {
+        self.standby_feedback = true;
+        self.run_fleet_inner(
+            validate_endpoints,
+            |input, control, settlement_only, standby| {
+                // Recovery starts with admission closed. It must still settle old grants.
+                if let Some(control) = control {
+                    if !settlement_only {
+                        control.qualify_tracking(None, |name, policy, timing| {
+                            qualify(&input, name, policy, timing)
+                        })?;
+                    }
+                    prepare_fleet(input, FleetPreparation::Motion(standby))
+                } else {
+                    prepare_fleet(
+                        input,
+                        FleetPreparation::ObservationOnly(
+                            standby.expect("qualified observation schedule"),
+                        ),
+                    )
+                }
+            },
+            open_fleet,
+            classify_policy,
+            prepare_policies,
+            (None, None),
+        )
+    }
+
+    fn run_fleet_inner<Input, Prepared, Backend, Policy, Setup, PreparePolicy>(
+        self,
+        validate_endpoints: impl FnOnce(&Input, &BTreeSet<PathBuf>) -> io::Result<()>,
+        prepare_fleet: impl FnOnce(
+            Input,
+            Option<&Control<FleetModeInput<Policy>, FleetDevice<Setup>>>,
+            bool,
+            Option<FleetStandbyTiming>,
+        ) -> io::Result<(Prepared, Vec<(String, JointRange)>)>,
+        open_fleet: impl FnOnce(Prepared, Instant) -> io::Result<(Backend, FleetStopRead<Backend>)>,
+        classify_policy: impl Fn(&Policy) -> (ReferenceKind, bool),
+        prepare_policies: impl FnOnce(
+            Option<Setup>,
+            Instant,
+            &[FleetTrackingPolicy<&Policy>],
+        ) -> io::Result<PreparePolicy>,
+        hooks: (
+            Option<FleetCancelReset<Backend::Revocation>>,
+            Option<FleetDynamics<Backend>>,
+        ),
+    ) -> io::Result<()>
+    where
+        Input: DeserializeOwned,
+        Policy: DeserializeOwned,
+        Setup: DeserializeOwned,
+        PreparePolicy: FnMut(&str, Policy) -> io::Result<FleetPolicy>,
+        Backend: FleetControl + Send + 'static,
+    {
         let Self {
             launch,
             fleet_handback,
+            standby_feedback,
         } = self;
-        let can_settle_cancel = fleet_handback.is_some() || cancel_reset.is_some();
+        let can_settle_cancel = fleet_handback.is_some() || hooks.0.is_some();
         run_device(
             launch,
             validate_endpoints,
-            |input, control, dispatch, body_observations| {
+            standby_feedback,
+            |input,
+             control: FleetHostControl<Policy, Setup>,
+             dispatch,
+             body_observations,
+             settlement_only,
+             standby| {
+                let control = match control {
+                    FleetHostControl::Motion(control) => control,
+                    FleetHostControl::Observation(control) => {
+                        let settings = standby.filter(|_| standby_feedback && !settlement_only)
+                            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "observation-only Fleet requires a supported passive sampling schedule"))?;
+                        if !dispatch.is_empty() {
+                            return Err(io::Error::new(
+                                io::ErrorKind::PermissionDenied,
+                                "observation-only Fleet does not accept Skill dispatch",
+                            ));
+                        }
+                        let timing = control.timing(settings)?;
+                        let (fleet, joints) = prepare_fleet(input, None, false, Some(timing))?;
+                        return Ok((
+                            fleet,
+                            QualifiedFleet::Observation(FleetObservationBinding {
+                                identity: control.identity,
+                                joints: joints.into_iter().collect(),
+                                readers: control.observation_readers,
+                                max_feedback_age: control.max_feedback_age,
+                                max_sample_span: control.max_sample_span,
+                            }),
+                        ));
+                    }
+                };
                 let stop = control.stop_confirmation();
                 if stop.cancel_settlement_max_wait.is_some() && !can_settle_cancel {
                     return Err(io::Error::new(
@@ -329,14 +565,37 @@ impl<'a> RuntimeHost<'a> {
                         "explicit Cancel settlement requires Fleet handback",
                     ));
                 }
-                let (fleet, joints) = prepare_fleet(input, stop)?;
+                let standby = standby.map(|sampling| control.standby_timing(sampling));
+                let (fleet, joints) =
+                    prepare_fleet(input, Some(&control), settlement_only, standby)?;
                 Ok((
                     fleet,
-                    control.qualify_fleet(joints, classify_policy, dispatch, body_observations)?,
-                    body_observations,
+                    QualifiedFleet::Motion(
+                        Box::new(control.qualify_fleet(
+                            joints,
+                            classify_policy,
+                            dispatch,
+                            body_observations,
+                        )?),
+                        body_observations,
+                    ),
                 ))
             },
-            move |(fleet, control, body_observations), ledger, startup| {
+            move |(fleet, qualified), ledger, startup| {
+                let open = || {
+                    check_startup(startup)?;
+                    open_fleet(fleet, startup)
+                };
+                let (control, body_observations) = match qualified {
+                    QualifiedFleet::Motion(control, body_observations) => {
+                        (control, body_observations)
+                    }
+                    QualifiedFleet::Observation(binding) => {
+                        return Core::open_observed_fleet(binding, ledger, || {
+                            open().map(|(fleet, _)| fleet)
+                        });
+                    }
+                };
                 let binding = control.bind(|setup, modes| {
                     check_startup(startup)?;
                     let mut prepare = prepare_policies(setup, startup, modes)?;
@@ -345,16 +604,12 @@ impl<'a> RuntimeHost<'a> {
                         prepare(name, policy).map(|policy| policy.0)
                     })
                 })?;
-                let open = || {
-                    check_startup(startup)?;
-                    open_fleet(fleet, startup)
-                };
-                Core::open_managed_fleet_with_cancel_reset(
+                Core::open_managed_fleet_with_dynamics(
                     binding,
                     ledger,
                     open,
                     fleet_handback,
-                    cancel_reset,
+                    hooks,
                     body_observations,
                 )
             },
@@ -400,10 +655,13 @@ impl<'a> RuntimeHost<'a> {
         run_device(
             self.launch,
             validate_endpoints,
+            false,
             |input,
              control: config::Control<config::GimbalModeInput, config::GimbalResource>,
              dispatch,
-             body_observations| {
+             body_observations,
+             _,
+             _| {
                 if body_observations {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
@@ -448,21 +706,38 @@ impl Supervision<'_> {
     }
 }
 
-fn run_device<Input, Mode, Device, Qualified, Backend>(
+#[derive(Clone, Copy)]
+enum ServeMode {
+    Ordinary(Option<StandbySampling>),
+    SettlementOnly,
+}
+
+impl ServeMode {
+    fn standby_sampling(self) -> Option<StandbySampling> {
+        match self {
+            Self::Ordinary(sampling) => sampling,
+            Self::SettlementOnly => None,
+        }
+    }
+}
+
+fn run_device<Input, C, Qualified, Backend>(
     launch: Launch<'_>,
     validate_endpoints: impl FnOnce(&Input, &BTreeSet<PathBuf>) -> io::Result<()>,
+    allow_standby_feedback: bool,
     qualify: impl FnOnce(
         Input,
-        config::Control<Mode, Device>,
+        C,
         &[SkillDispatch],
         bool,
+        bool,
+        Option<StandbySampling>,
     ) -> io::Result<Qualified>,
     open: impl FnOnce(Qualified, &Path, Instant) -> io::Result<Arc<Core<Backend>>>,
 ) -> io::Result<()>
 where
     Input: DeserializeOwned,
-    Mode: DeserializeOwned,
-    Device: DeserializeOwned,
+    C: HostControl + DeserializeOwned,
     Backend: ManagedHardware,
 {
     let args;
@@ -496,7 +771,14 @@ where
         ),
     };
     let bytes = fs::read(profile)?;
-    let mut config: Config<Input, Mode, Device> = Config::decode(&bytes)?;
+    let mut config: Config<Input, C> = Config::decode(&bytes)?;
+    let standby = config.standby_sampling()?;
+    if standby.is_some() && !allow_standby_feedback {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "this host does not supply standby Fleet feedback",
+        ));
+    }
     let body_observations = config
         .sockets
         .observations
@@ -505,9 +787,9 @@ where
     let profile_sha256 = || format!("{:x}", Sha256::digest(&bytes));
     let request = match (action, rest) {
         (Some("serve"), _) => {
-            let settlement_only = match rest {
-                [] => false,
-                [flag] if flag == "--settlement-only" => true,
+            let mode = match rest {
+                [] => ServeMode::Ordinary(standby),
+                [flag] if flag == "--settlement-only" => ServeMode::SettlementOnly,
                 _ => return Err(usage()),
             };
             let startup = Instant::now()
@@ -521,8 +803,17 @@ where
                 &profile_sha256(),
                 startup,
                 supervision,
-                settlement_only,
-                |input, control| qualify(input, control, &[], body_observations),
+                mode,
+                |input, control| {
+                    qualify(
+                        input,
+                        control,
+                        &[],
+                        body_observations,
+                        matches!(mode, ServeMode::SettlementOnly),
+                        mode.standby_sampling(),
+                    )
+                },
                 open,
             );
         }
@@ -534,14 +825,32 @@ where
                 }
                 _ => return Err(usage()),
             };
-            config.validate_profile()?;
+            let paths = config.validate_profile()?;
+            let observation_only = config.control.observation_only();
+            if observation_only {
+                validate_endpoints(&config.hardware, &paths)?;
+            }
             dispatch.retain(|request| request.socket_path == config.sockets.skill);
             qualify(
                 config.hardware,
                 config.control,
                 &dispatch,
                 body_observations,
+                false,
+                standby,
             )?;
+            if observation_only {
+                println!(
+                    "{}",
+                    json!({
+                        "config_sha256": profile_sha256(),
+                        "fleet_observation_only": true,
+                        "control_skill_endpoint_requirements": [],
+                        "control_skill_endpoint_offers": [],
+                    })
+                );
+                return Ok(());
+            }
             println!(
                 "{}",
                 json!({
@@ -636,18 +945,22 @@ fn wait_for_readiness(
     }
 }
 
-fn serve<Input, Backend, Mode, Device, Qualified>(
-    config: Config<Input, Mode, Device>,
+fn serve<Input, Backend, C, Qualified>(
+    config: Config<Input, C>,
     profile_sha256: &str,
     startup: Instant,
     supervision: Supervision<'_>,
-    settlement_only: bool,
-    qualify: impl FnOnce(Input, config::Control<Mode, Device>) -> io::Result<Qualified>,
+    mode: ServeMode,
+    qualify: impl FnOnce(Input, C) -> io::Result<Qualified>,
     open: impl FnOnce(Qualified, &Path, Instant) -> io::Result<Arc<Core<Backend>>>,
 ) -> io::Result<()>
 where
     Backend: ManagedHardware,
+    C: HostControl,
 {
+    let standby_sampling = mode.standby_sampling();
+    let settlement_only = matches!(mode, ServeMode::SettlementOnly);
+    let observation_only = config.control.observation_only();
     let qualified = qualify(config.hardware, config.control)?;
     check_startup(startup)?;
     let signals = match supervision {
@@ -670,8 +983,14 @@ where
         state
     };
 
-    let control = Endpoint::bind(config.sockets.control)?;
-    let skill = Endpoint::bind(config.sockets.skill)?;
+    let commands = (!observation_only)
+        .then(|| {
+            Ok::<_, io::Error>((
+                Endpoint::bind(config.sockets.control)?,
+                Endpoint::bind(config.sockets.skill)?,
+            ))
+        })
+        .transpose()?;
     let management = Endpoint::bind(config.sockets.management)?;
     let observers = config
         .sockets
@@ -684,19 +1003,23 @@ where
     let io_budget = config.local_io_budget;
     let supervisor_uid = config.supervisor_uid;
     let mut drained = false;
+    let stop_sampler = AtomicBool::new(false);
     let served = thread::scope(|scope| {
         let listeners = Listeners::new()?;
-        let direct_core = Arc::clone(&core);
-        listeners.accept(scope, &control, max_connections, move |peer| {
-            direct_core.serve(peer, None)
-        })?;
-        let skill_core = Arc::clone(&core);
-        listeners.accept(scope, &skill, max_connections, move |peer| {
-            skill_core.serve_execution(peer, io_budget)
-        })?;
+        if let Some((control, skill)) = &commands {
+            let direct_core = Arc::clone(&core);
+            listeners.accept(scope, control, max_connections, move |peer| {
+                direct_core.serve(peer, None)
+            })?;
+            let skill_core = Arc::clone(&core);
+            listeners.accept(scope, skill, max_connections, move |peer| {
+                skill_core.serve_execution(peer, io_budget)
+            })?;
+        }
         let mut observation_permits = BTreeMap::new();
         for (endpoint, permit) in &observers {
             let observation_core = Arc::clone(&core);
+            let standby = permit.standby_feedback.is_some();
             let permit = Arc::new(ObservationPermit {
                 uid: permit.uid,
                 binding: identity.to_owned(),
@@ -709,7 +1032,7 @@ where
             });
             observation_permits.insert(endpoint.path.clone(), Arc::clone(&permit));
             listeners.accept(scope, endpoint, max_connections, move |peer| {
-                observation_core.serve_observations(peer, &permit)
+                observation_core.serve_observations_with_standby(peer, &permit, standby)
             })?;
         }
         let observation_permits = Arc::new(observation_permits);
@@ -728,6 +1051,17 @@ where
             })
         })?;
 
+        let sampler = standby_sampling.map(|settings| {
+            let core = &core;
+            let stop = &stop_sampler;
+            scope.spawn(move || {
+                while !stop.load(Ordering::Acquire) {
+                    core.poll_standby_feedback(settings.read_budget);
+                    thread::park_timeout(settings.period);
+                }
+            })
+        });
+
         let serving = (|| {
             let check_readiness = || match startup_deadline {
                 Some(end) => {
@@ -744,6 +1078,7 @@ where
             {
                 core.close_admission();
             }
+            core.publish_simulation_observations();
             let ready = writeln!(
                 io::stdout().lock(),
                 "{}",
@@ -793,6 +1128,11 @@ where
                 }
             }
         })();
+        if let Some(sampler) = &sampler {
+            core.close_admission();
+            stop_sampler.store(true, Ordering::Release);
+            sampler.thread().unpark();
+        }
         loop {
             match core.drain() {
                 Ok(ManagedState::Drained) => {
@@ -804,8 +1144,12 @@ where
             }
             thread::sleep(config.shutdown_check_period);
         }
+        core.revoke_simulation_observations();
         for permit in observation_permits.values() {
             core.revoke_observation(permit);
+        }
+        if let Some(sampler) = sampler {
+            sampler.join().unwrap();
         }
         serving
     });

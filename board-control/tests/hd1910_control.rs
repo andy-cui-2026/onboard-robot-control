@@ -46,6 +46,7 @@ fn config(path: &Path) -> BusConfig {
                     min_rad: -2.0,
                     max_rad: 2.0,
                 }),
+                control_limits_rad: None,
                 write_limits: None,
             })
             .map(unicast)

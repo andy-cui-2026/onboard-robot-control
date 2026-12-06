@@ -4,6 +4,7 @@
 
 """Check product dependency boundaries and the software acceptance environment."""
 import fcntl
+from hashlib import file_digest
 import json
 import os
 from pathlib import Path
@@ -63,9 +64,20 @@ def archive_matches(source, stem, root):
 
 
 def sdk_archives(pin):
-    if subprocess.run(["sha256sum", "--check", "--status", pin]).returncode != 0:
-        sys.exit(f"SDK archive digest mismatch: {pin}")
-    return [Path(line.split()[1]) for line in pin.read_text().splitlines()]
+    location = os.environ.get("ONBOARD_SDK_DIR")
+    if not location or not Path(location).is_absolute():
+        sys.exit("Set ONBOARD_SDK_DIR to the absolute path of the release SDK directory")
+    archives = []
+    for line in pin.read_text().splitlines():
+        checksum, name = line.split()
+        archive = Path(location) / name
+        if Path(name).name != name or not archive.is_file():
+            sys.exit(f"Missing release SDK: {name}")
+        with archive.open("rb") as stream:
+            if file_digest(stream, "sha256").hexdigest() != checksum:
+                sys.exit(f"SDK archive digest mismatch: {name}")
+        archives.append(archive)
+    return archives
 
 
 def prepare_sdk_archives(pin):
@@ -160,10 +172,14 @@ if sys.argv[1:2] == ["--reference"]:
                  if package["name"] == "onboard-board-control"]
     if manifests != [inputs.absolute() / "board-control" / "Cargo.toml"]:
         sys.exit("The PTY reference assembly must use the local Control board driver")
-    hwi_packages = {package["name"] for package in graph["packages"]
-                    if (package["repository"] or "").endswith("/onboard-hardware-interface")}
-    if hwi_packages != {HARDWARE_SDK}:
-        sys.exit("The PTY reference assembly must only use the public Hardware Interface SDK")
+    onboard_packages = {package["name"] for package in graph["packages"]
+                       if package["name"].startswith("onboard-")}
+    allowed = {path.name for path in consumer.joinpath("packages").iterdir()}
+    # Reference inputs include scoped product archives and the three verified SDKs.
+    allowed_onboard = {tomllib.loads((inputs / path / "Cargo.toml").read_text())["package"]["name"]
+                       for path in allowed}
+    if not onboard_packages <= allowed_onboard:
+        sys.exit("The reference assembly uses an unselected first-party dependency")
     print("Cargo reference assembly inputs verified")
     sys.exit(0)
 

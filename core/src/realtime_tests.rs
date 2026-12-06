@@ -46,27 +46,24 @@ fn manual_cutoff_renewal_and_expiry_cannot_both_claim_the_same_deadline() {
 }
 
 fn authority() -> Mutex<GateState> {
-    Mutex::new(GateState {
-        phase: Gate::Open(Owner {
-            grant: 1,
-            source: "test".into(),
-            device: Some(GENERATION),
-            fence: None,
-            opening_failure: None,
-            admitted: true,
-            until: Some(Deadline::after(Duration::from_secs(3)).unwrap()),
-            mode: 0,
-            scope: JointScope::FLEET,
-            connection: None,
-            scheduler: None,
-            expiration: None,
-            teaching_window: None,
-            stop_check: Arc::default(),
-        }),
-        admitting: true,
-        operations: 0,
-        last_handback: None,
-    })
+    let mut gate = GateState::new(false);
+    gate.phase = Gate::Open(Owner {
+        grant: 1,
+        source: "test".into(),
+        device: Some(GENERATION),
+        fence: None,
+        opening_failure: None,
+        admitted: true,
+        until: Some(Deadline::after(Duration::from_secs(3)).unwrap()),
+        mode: 0,
+        scope: JointScope::FLEET,
+        connection: None,
+        scheduler: None,
+        expiration: None,
+        teaching_window: None,
+        stop_check: Arc::default(),
+    });
+    Mutex::new(gate)
 }
 
 #[test]

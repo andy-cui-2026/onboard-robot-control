@@ -24,7 +24,7 @@ use std::{
     io,
     num::NonZeroUsize,
     sync::{
-        Arc,
+        Arc, TryLockError,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -43,9 +43,21 @@ pub enum FleetStopTime {
 /// Axis observations must begin during this call and finish by its deadline.
 pub type FleetStopRead<B> = fn(&mut B, Instant) -> io::Result<(joint::Batch, FleetStopTime)>;
 
-/// Isolate with the protection deadline, then verify a reset before the authorization deadline.
+/// Isolate with the protection deadline, then request authorization before resetting the world.
 /// The caller owns the Core gate; the provider must also exclude newer device writers.
-pub type FleetCancelReset<R> = fn(&R, u64, Instant, Instant, &mut bool) -> io::Result<()>;
+pub type FleetCancelReset<R> = fn(
+    &R,
+    u64,
+    Instant,
+    &mut ResetProgress,
+    &mut dyn FnMut() -> io::Result<Instant>,
+) -> io::Result<()>;
+
+/// Physical facts known by a simulation backend even when the callback fails.
+pub struct ResetProgress {
+    pub fenced: bool,
+    pub started: bool,
+}
 
 /// The latest explicit cancellation with durable handback for an assembled fleet.
 #[derive(Default)]
@@ -100,6 +112,9 @@ pub trait Device: Sized + Send + 'static {
     const RECOVER_WITHOUT_GENERATION: bool = false;
 
     fn verify_standby(core: &Core<Self>, end: Instant) -> io::Result<()>;
+    fn read_standby_feedback(&mut self, _end: Instant) -> io::Result<joint::Batch> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
     fn prepare<'a>(
         core: &'a Core<Self>,
         device: &mut Self,
@@ -143,6 +158,10 @@ impl<B: FleetControl + Send + 'static> Device for B {
     type Revocation = B::Revocation;
     type StopRead = FleetStopRead<B>;
 
+    fn read_standby_feedback(&mut self, end: Instant) -> io::Result<joint::Batch> {
+        self.read(end)
+    }
+
     fn verify_standby(core: &Core<Self>, end: Instant) -> io::Result<()> {
         let started = Instant::now();
         let batch = core
@@ -156,12 +175,17 @@ impl<B: FleetControl + Send + 'static> Device for B {
             .modes
             .iter()
             .any(|mode| mode.fleet().synchronized_feedback);
+        let requirement = if core.binding.config.sources.is_empty() {
+            FeedbackRequirement::TorqueOff
+        } else {
+            FeedbackRequirement::Stopped
+        };
         core.binding.config.fleet().samples(
             &core.joints,
             &batch,
             synchronized,
             Some(started),
-            FeedbackRequirement::Stopped,
+            requirement,
             |_| true,
         )
     }
@@ -299,17 +323,37 @@ impl<B: FleetControl + Send + 'static> Device for B {
             .synchronized_feedback;
         let mut window = StopWindow::default();
         loop {
-            let start = Instant::now();
-            if start >= end {
+            let waiting_since = Instant::now();
+            if waiting_since >= end {
                 return Err(io::ErrorKind::TimedOut.into());
             }
-            let read_end = core.protection_end(start)?.min(end);
-            let (batch, time) = {
-                let mut fleet = core
-                    .ordinary
-                    .try_lock()
-                    .map_err(|_| io::ErrorKind::WouldBlock)?;
-                (core.stop_read)(&mut *fleet, read_end)?
+            let read_end = core.protection_end(waiting_since)?.min(end);
+            let (start, batch, time) = {
+                let mut fleet = loop {
+                    match core.ordinary.try_lock() {
+                        Ok(fleet) => break fleet,
+                        Err(TryLockError::WouldBlock) => {
+                            let remaining = read_end.saturating_duration_since(Instant::now());
+                            if remaining.is_zero() {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::TimedOut,
+                                    "Fleet stop deadline expired waiting for the device owner",
+                                ));
+                            }
+                            std::thread::sleep(remaining.min(Duration::from_millis(1)));
+                        }
+                        Err(TryLockError::Poisoned(_)) => {
+                            return Err(io::Error::other("Fleet device owner failed"));
+                        }
+                    }
+                };
+                // The stop reader must supply a fresh batch after it gets the owner.
+                let start = Instant::now();
+                if start >= read_end {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                let (batch, time) = (core.stop_read)(&mut *fleet, read_end)?;
+                (start, batch, time)
             };
             if read_end < end && Instant::now() > read_end {
                 return Err(io::ErrorKind::TimedOut.into());

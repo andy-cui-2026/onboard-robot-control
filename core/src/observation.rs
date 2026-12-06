@@ -2,14 +2,18 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use crate::gimbal::GimbalBodyReadback;
-use crate::{BodyFeedback, Core, Mode, device::Device, invalid, session::peer_uid};
+use crate::{
+    BodyFeedback, Core, DeviceBinding, Mode, binding::FeedbackRequirement, device::Device,
+    grant::OperationInFlight, invalid, session::peer_uid,
+};
 use onboard_hardware_sdk::{
     gimbal::{GimbalStatus, PitchReference},
     joint,
 };
 use onboard_robot_control_sdk::{
     BodyFeedbackSample, BodyObservation, DeviceTransaction, GimbalBodyJoints, GimbalEstimate,
-    GimbalPitchReference, JointObservation, Observation, Operation, Outcome, send_observation,
+    GimbalPitchReference, JointObservation, Observation, Operation, Outcome, StandbyFeedbackSample,
+    send_observation,
 };
 use std::{
     collections::VecDeque,
@@ -26,6 +30,7 @@ use std::{
 const FEEDBACK: u8 = 1;
 const RECEIPTS: u8 = 2;
 const BODY_FEEDBACK: u8 = 4;
+const STANDBY_FEEDBACK: u8 = 8;
 
 pub(super) struct BodySource {
     source: Arc<BodyFeedback>,
@@ -102,6 +107,14 @@ impl Write for ObservationWriter<'_> {
 
 pub(crate) struct Feed {
     readers: Box<[Reader]>,
+    standby: Mutex<Option<StandbyBatch>>,
+}
+
+#[derive(Clone)]
+struct StandbyBatch {
+    revision: u64,
+    valid_until: Instant,
+    batch: Arc<joint::Batch>,
 }
 
 #[derive(Default)]
@@ -144,6 +157,7 @@ enum Event {
         body_source: Option<GimbalBodyReadback>,
     },
     Body,
+    Standby,
     Receipt(Arc<Receipt>),
 }
 
@@ -156,6 +170,7 @@ impl Feed {
         readers.resize_with(capacity, Reader::default);
         Ok(Self {
             readers: readers.into_boxed_slice(),
+            standby: Mutex::default(),
         })
     }
 
@@ -268,6 +283,79 @@ impl Reader {
 }
 
 impl<B: Device> Core<B> {
+    /// Refresh the shared read-only Fleet view. The host calls this from one sampler.
+    pub fn poll_standby_feedback(&self, budget: Duration) {
+        let sample = self.read_standby_feedback(budget).ok();
+        *self.feed.standby.lock().unwrap() = sample;
+    }
+
+    fn read_standby_feedback(&self, budget: Duration) -> io::Result<StandbyBatch> {
+        if !self
+            .feed
+            .readers
+            .iter()
+            .any(|reader| reader.mask.load(Ordering::Acquire) & STANDBY_FEEDBACK != 0)
+        {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        let DeviceBinding::Fleet(fleet) = &self.binding.config.device else {
+            return Err(io::ErrorKind::Unsupported.into());
+        };
+        let mut device = self
+            .ordinary
+            .try_lock()
+            .map_err(|_| io::ErrorKind::WouldBlock)?;
+        let revision = {
+            let mut gate = self.gate.lock().unwrap();
+            let revision = gate.standby_revision().ok_or(io::ErrorKind::WouldBlock)?;
+            gate.operations += 1;
+            revision
+        };
+        let _in_flight = OperationInFlight(&self.gate);
+        let started = Instant::now();
+        let end = started
+            .checked_add(budget.min(fleet.max_feedback_age))
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        let batch = device.read_standby_feedback(end)?;
+        let valid_until = batch
+            .started_at
+            .checked_add(fleet.max_feedback_age)
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        if Instant::now() >= end || batch.started_at < started {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        fleet.samples(
+            &self.joints,
+            &batch,
+            false,
+            Some(started),
+            FeedbackRequirement::TorqueOff,
+            |_| true,
+        )?;
+        if self.gate.lock().unwrap().standby_revision() != Some(revision) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        Ok(StandbyBatch {
+            revision,
+            valid_until,
+            batch: Arc::new(batch),
+        })
+    }
+
+    fn standby_sample(&self, stream_started: Instant) -> Option<StandbyBatch> {
+        let gate = self.gate.lock().unwrap();
+        let revision = gate.standby_revision()?;
+        let sample = self.feed.standby.lock().unwrap();
+        sample
+            .as_ref()
+            .filter(|sample| {
+                sample.revision == revision
+                    && sample.batch.started_at >= stream_started
+                    && Instant::now() < sample.valid_until
+            })
+            .cloned()
+    }
+
     /// Withdraw an endpoint's permit and wake idle observation sessions.
     pub fn revoke_observation(&self, permit: &ObservationPermit) {
         permit.revoke();
@@ -281,12 +369,23 @@ impl<B: Device> Core<B> {
     /// admitted reader has its own permit, bounded queue and sequence coverage.
     pub fn serve_observations(
         &self,
+        socket: UnixStream,
+        permit: &ObservationPermit,
+    ) -> io::Result<()> {
+        self.serve_observations_with_standby(socket, permit, false)
+    }
+
+    /// Serve the existing observation protocol with the opted-in standby projection.
+    pub fn serve_observations_with_standby(
+        &self,
         mut socket: UnixStream,
         permit: &ObservationPermit,
+        standby: bool,
     ) -> io::Result<()> {
         let mask = (u8::from(permit.feedback) * FEEDBACK)
             | (u8::from(permit.receipts) * RECEIPTS)
-            | (u8::from(permit.body_feedback) * BODY_FEEDBACK);
+            | (u8::from(permit.body_feedback) * BODY_FEEDBACK)
+            | (u8::from(standby) * STANDBY_FEEDBACK);
         if mask == 0 || permit.check_period.is_zero() {
             return Err(invalid("invalid observation configuration"));
         }
@@ -331,11 +430,12 @@ impl<B: Device> Core<B> {
             permit,
         };
         let result = (|| {
+            let stream_started = Instant::now();
             send_observation(
                 &mut writer,
                 &Observation::Started {
                     binding: self.binding.config.identity.clone(),
-                    started_at: self.stamp(Instant::now())?,
+                    started_at: self.stamp(stream_started)?,
                     next_sequence,
                 },
             )?;
@@ -343,6 +443,8 @@ impl<B: Device> Core<B> {
             // The outer option distinguishes an initial read from a withdrawal.
             let mut previous_body = None;
             let mut body_pending = false;
+            let mut previous_standby = None;
+            let mut standby_pending = false;
             loop {
                 let now = Instant::now();
                 if !*permit.active.lock().unwrap() {
@@ -365,6 +467,15 @@ impl<B: Device> Core<B> {
                         if latest != previous_body {
                             body_pending = reader.post(BODY_FEEDBACK, || Some(Event::Body));
                         }
+                    }
+                }
+                if standby && !standby_pending {
+                    let latest = Some(
+                        self.standby_sample(stream_started)
+                            .map(|value| value.batch.finished_at),
+                    );
+                    if latest != previous_standby {
+                        standby_pending = reader.post(STANDBY_FEEDBACK, || Some(Event::Standby));
                     }
                 }
                 let wait = last_body_check.map_or(permit.check_period, |last| {
@@ -392,6 +503,11 @@ impl<B: Device> Core<B> {
                         .ok()
                         .map(|sample| sample.map(|(sample, _)| sample.last_observed));
                     self.body_observation(sequence, current.unwrap_or(None))?
+                } else if matches!(event, Event::Standby) {
+                    standby_pending = false;
+                    let sample = self.standby_sample(stream_started);
+                    previous_standby = Some(sample.as_ref().map(|sample| sample.batch.finished_at));
+                    self.standby_observation(sequence, sample)?
                 } else {
                     self.observation(sequence, event)?
                 };
@@ -409,30 +525,7 @@ impl<B: Device> Core<B> {
     fn observation(&self, sequence: u64, event: Event) -> io::Result<Observation> {
         match event {
             Event::Feedback(source, batch) => {
-                let mut samples = Vec::with_capacity(batch.samples.len());
-                for (id, data) in &batch.samples {
-                    let joint = batch
-                        .binding
-                        .joints
-                        .iter()
-                        .find(|joint| joint.id == *id)
-                        .map(|joint| joint.name.clone());
-                    let value = match data {
-                        Ok(f) => JointObservation::Measured {
-                            first_observed_at: self.stamp(f.first_observed_at)?,
-                            last_observed_at: self.stamp(f.last_observed_at)?,
-                            position_rad: f.position_rad,
-                            velocity_rad_per_s: f.velocity_rad_per_s,
-                            torque_enabled: f.torque_enabled,
-                            alarm: f.alarm,
-                        },
-                        Err(f) => JointObservation::Fault {
-                            kind: format!("{:?}", f.kind),
-                            detail: f.detail.clone(),
-                        },
-                    };
-                    samples.push((*id, joint, value));
-                }
+                let samples = self.joint_observations(&batch)?;
                 let started_at = self.stamp(batch.started_at)?;
                 let finished_at = self.stamp(batch.finished_at)?;
                 let synchronized = batch.synchronized;
@@ -459,6 +552,70 @@ impl<B: Device> Core<B> {
                         finished_at,
                     },
                 })
+            }
+            Event::Standby => unreachable!("standby events require a fresh view at send time"),
+            event => self.other_observation(sequence, event),
+        }
+    }
+
+    fn joint_observations(
+        &self,
+        batch: &joint::Batch,
+    ) -> io::Result<Vec<(u8, Option<String>, JointObservation)>> {
+        let mut samples = Vec::with_capacity(batch.samples.len());
+        for (id, data) in &batch.samples {
+            let joint = batch
+                .binding
+                .joints
+                .iter()
+                .find(|joint| joint.id == *id)
+                .map(|joint| joint.name.clone());
+            let value = match data {
+                Ok(f) => JointObservation::Measured {
+                    first_observed_at: self.stamp(f.first_observed_at)?,
+                    last_observed_at: self.stamp(f.last_observed_at)?,
+                    position_rad: f.position_rad,
+                    velocity_rad_per_s: f.velocity_rad_per_s,
+                    torque_enabled: f.torque_enabled,
+                    alarm: f.alarm,
+                },
+                Err(f) => JointObservation::Fault {
+                    kind: format!("{:?}", f.kind),
+                    detail: f.detail.clone(),
+                },
+            };
+            samples.push((*id, joint, value));
+        }
+        Ok(samples)
+    }
+
+    fn standby_observation(
+        &self,
+        sequence: u64,
+        sample: Option<StandbyBatch>,
+    ) -> io::Result<Observation> {
+        let sample = sample
+            .map(|sample| {
+                Ok::<_, io::Error>(StandbyFeedbackSample {
+                    started_at: self.stamp(sample.batch.started_at)?,
+                    finished_at: self.stamp(sample.batch.finished_at)?,
+                    valid_until: self.stamp(sample.valid_until)?,
+                    synchronized: sample.batch.synchronized,
+                    samples: self.joint_observations(&sample.batch)?,
+                })
+            })
+            .transpose()?;
+        Ok(Observation::StandbyFeedback {
+            sequence,
+            binding: self.binding.config.identity.clone(),
+            sample,
+        })
+    }
+
+    fn other_observation(&self, sequence: u64, event: Event) -> io::Result<Observation> {
+        match event {
+            Event::Feedback(..) | Event::Standby => {
+                unreachable!("joint feedback is handled separately")
             }
             Event::Gimbal {
                 grant,

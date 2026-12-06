@@ -374,8 +374,9 @@ pub enum ManualLocomotionPhase {
     Supporting,
 }
 
-/// Actual device adoption of a manual motion command. Velocity is the actor
-/// input used on the adopted cycle. Measured motion is reported by observers.
+/// Actual device adoption of a manual motion command. Walk velocity is the actor
+/// input used on the adopted cycle, or zero while a walk prepares its home pose.
+/// Measured motion is reported by observers.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ManualMotionAdoption {
     pub number: u64,
@@ -548,6 +549,14 @@ pub enum Observation {
         binding: String,
         sample: Option<BodyFeedbackSample>,
     },
+    /// Latest complete torque-off Fleet sample on an opted-in observation endpoint.
+    /// `None` marks the view unavailable. A sample starts no earlier than this stream's
+    /// `Started` timestamp and is valid only until `valid_until`.
+    StandbyFeedback {
+        sequence: u64,
+        binding: String,
+        sample: Option<StandbyFeedbackSample>,
+    },
     /// Measured joint feedback from an authorized torque-off teaching grant.
     TeachingFeedback {
         sequence: u64,
@@ -574,6 +583,15 @@ pub enum Observation {
         reported_at: Deadline,
         outcome: Outcome,
     },
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub struct StandbyFeedbackSample {
+    pub started_at: Deadline,
+    pub finished_at: Deadline,
+    pub valid_until: Deadline,
+    pub synchronized: bool,
+    pub samples: Vec<(u8, Option<String>, JointObservation)>,
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]

@@ -2,7 +2,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use super::control::{State, Target, axis_outcome};
-use super::{BusConfig, GOAL_REGISTER, Hd1910, TORQUE_REGISTER, validate_buses};
+use super::{
+    BusConfig, FEEDBACK_WIDTH, GOAL_REGISTER, Hd1910, TORQUE_REGISTER, TORQUE_WIDTH,
+    reserve_group_reads, validate_buses,
+};
 use crate::slot::Slot;
 use onboard_hardware_sdk::joint::{
     self, AxisReceipt, Fault, FaultKind, FleetCommand, FleetControl, FleetReceipt, FleetRevocation,
@@ -30,6 +33,17 @@ pub struct FleetConfig {
 }
 
 impl FleetConfig {
+    /// Assemble a Fleet whose bus workers have no write profile.
+    pub fn observation_only(buses: Vec<BusConfig>, handoff_bound: Duration) -> io::Result<Self> {
+        if buses.iter().any(|bus| bus.write_profile.is_some()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "observation-only HD1910 Fleet cannot configure a write profile",
+            ));
+        }
+        Self::new(buses, handoff_bound, NonZeroUsize::MIN)
+    }
+
     /// Validate the whole assembly before any endpoint can be opened.
     pub fn new(
         buses: Vec<BusConfig>,
@@ -48,6 +62,51 @@ impl FleetConfig {
             handoff_bound,
             receipt_capacity,
         })
+    }
+
+    /// Reject a standby schedule that cannot complete the passive read plan.
+    pub fn qualify_standby_read(
+        &self,
+        budget: Duration,
+        max_sample_span: Duration,
+    ) -> io::Result<()> {
+        let window = budget.saturating_sub(self.handoff_bound);
+        let mut wire = Duration::ZERO;
+        let mut sampling = Duration::ZERO;
+        for bus in &self.buses {
+            let mut lane_wire = Duration::ZERO;
+            let mut lane_sampling = Duration::ZERO;
+            for group in &bus.read_groups {
+                reserve_group_reads(
+                    &mut lane_wire,
+                    &mut lane_sampling,
+                    bus.baud,
+                    group.motors.len(),
+                    group.reply_bound,
+                    [TORQUE_WIDTH, FEEDBACK_WIDTH],
+                );
+            }
+            wire = wire.max(lane_wire);
+            sampling = sampling.max(lane_sampling);
+        }
+        if wire > max_sample_span {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "HD1910 standby observation wire time {wire:?} exceeds sample span {max_sample_span:?}"
+                ),
+            ));
+        }
+        if wire >= window || sampling > window {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "HD1910 standby reads require {sampling:?} of sampling time and a {:?} handoff, effective read budget {budget:?}",
+                    self.handoff_bound,
+                ),
+            ));
+        }
+        Ok(())
     }
 }
 

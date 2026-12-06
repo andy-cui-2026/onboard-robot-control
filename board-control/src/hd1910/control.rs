@@ -17,12 +17,20 @@ use std::{
 const IDENTITY_EEPROM_REGISTER: u8 = 0;
 pub(super) const MAX_FLEET_READ_WIDTH: usize = 19;
 const MODE_SETTINGS_REGISTER: u8 = 30;
-const MODE_SETTINGS_WIDTH: usize = 18;
+pub(super) const MODE_SETTINGS_WIDTH: usize = 18;
 const SETTINGS_OFFSET: usize = (TORQUE_REGISTER - MODE_SETTINGS_REGISTER) as usize;
 // The qualified model-10, firmware-3.46 write recipe.
 const QUALIFIED_POSITION_MODE: u8 = 4;
 const QUALIFIED_PHASE: u8 = 52;
 type Samples = Vec<(u8, Result<Feedback, Fault>)>;
+
+pub struct SingleAxisSettings {
+    pub identity: Identity,
+    pub first_register: u8,
+    pub registers: [u8; MODE_SETTINGS_WIDTH],
+    pub status: u8,
+    pub observed_at: Instant,
+}
 
 fn denied(detail: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, detail)
@@ -80,6 +88,42 @@ impl State {
 }
 
 impl Hd1910 {
+    /// Inspect one configured read-only axis with its original identity and a single settings read.
+    pub fn read_single_axis_settings(
+        &mut self,
+        deadline: Instant,
+    ) -> io::Result<SingleAxisSettings> {
+        let [motor] = self.binding.motors.as_slice() else {
+            return Err(invalid(
+                "settings inspection requires exactly one configured axis",
+            ));
+        };
+        if self.write_profile.is_some() {
+            return Err(invalid("settings inspection requires a read-only bus"));
+        }
+        let identity = *motor
+            .identity
+            .as_ref()
+            .map_err(|fault| control_error(fault.clone()))?;
+        if identity.status != 0 {
+            return Err(invalid("device identity reply reports a status alarm"));
+        }
+        let id = self.binding.joints()[0].id;
+        let (registers, status, observed_at) = self
+            .registers::<MODE_SETTINGS_WIDTH>(id, MODE_SETTINGS_REGISTER, deadline)
+            .map_err(control_error)?;
+        if status != 0 {
+            return Err(invalid("device settings reply reports a status alarm"));
+        }
+        Ok(SingleAxisSettings {
+            identity,
+            first_register: MODE_SETTINGS_REGISTER,
+            registers,
+            status,
+            observed_at,
+        })
+    }
+
     fn validate_state(
         &self,
         index: usize,
@@ -316,19 +360,24 @@ impl Hd1910 {
         if !state.enabled {
             return Err(denied("position command requires enabled torque"));
         }
-        let cal = self.binding.motors[index].encoder.as_ref().unwrap();
+        let motor = &self.binding.motors[index];
+        let cal = motor.encoder.as_ref().unwrap();
         let [min_rad, max_rad] = self.binding.joints()[index].position_limits_rad.unwrap();
-        let limits = min_rad..=max_rad;
-        let raw = (f64::from(cal.raw_zero)
-            + f64::from(cal.direction) * rad * 4096.0 / std::f64::consts::TAU)
-            .round();
-        if !limits.contains(&rad)
-            || !(f64::from(state.low)..=f64::from(state.high)).contains(&raw)
-            || !limits.contains(&radians(cal, raw as i32))
-        {
-            return Err(denied("position exceeds calibrated or EEPROM bounds"));
+        let raw_limits = state.low..=state.high;
+        let raw = cal
+            .position_counts(min_rad..=max_rad, raw_limits.clone(), rad)
+            .ok_or_else(|| denied("position exceeds calibrated or EEPROM bounds"))?;
+        let Some([lower, upper]) = motor.control_limits_rad else {
+            return Ok(raw);
+        };
+        let control = lower..=upper;
+        if !control.contains(&rad) {
+            return Err(denied("position exceeds the configured control bounds"));
         }
-        Ok(raw as u16)
+        cal.controlled_counts(raw, &raw_limits, &control)
+            .ok_or_else(|| {
+                denied("no encoded position meets the configured control and EEPROM bounds")
+            })
     }
 
     fn sync_write<const N: usize>(
